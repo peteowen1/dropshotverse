@@ -62,3 +62,16 @@ Structured scientific ledger of strictly out-of-sample (OOS) match-prediction ex
 - **2026 Clean Forward vs Betfair Exchange Closing (`dropshotdata/scripts/eval_v7_tennis_vs_betfair_2026.py`, `2,193` Betfair markets Jan–Mar 2026 -> `n = 346` verified, `100.00%` settlement agreement):**
   - `R1_v7_PhysicsOffset`: `0.56101` vs Betfair Closing `0.55583` (`+0.00518`, `p = 0.411` — statistically indistinguishable from Betfair Exchange Closing!).
   - **2026 Betfair Closing ROI (net of 2% commission, `max_odds <= 8.0`):** positive at every edge threshold — `>= 2pp` **`+0.65% (+1.49u)`** (vs Base `-1.24%`), `>= 3pp` **`+0.13% (+0.25u)`** (vs Base `-3.81%`), `>= 5pp` **`+2.05% (+2.36u)`** (vs Base `-0.77%`).
+
+
+## 2026-12-04 (Round 3) — Tennis Multi-Cut Failure Audit & Production 2D-GH / `v7_physics_offset.py` Wiring
+
+- **Production Wiring:**
+  - Wired exact 2D Gauss-Hermite physics (`tennis_physics_gh.p_match_gh_vec`, `sigma_form=0.22, rho_form=0.85`, 10-pt Slam deciding TB) with 100% train/serve parity into `train_best_model.py` and `xgb_bt_rating.py` via `DSV_USE_GH_PHYSICS=1`.
+  - Exported reusable antisymmetric `v7_physics_offset.py` (`fit_v7_physics_offset`, `predict_v7_physics_offset`) verified to `1e-12` orientation symmetry.
+- **Multi-Cut Market Failure Audit (7-Yr Pinnacle `n = 23,584` + 2026 Betfair `n = 346`):**
+  - **Strongest Cuts:** 2026 Betfair Toss-ups `0.50–0.60` (`-0.01468` beating Betfair!), Veterans `150+` matches (`+0.00465` PS / `+0.00388` BF 2026), `0.70–0.80` (`+0.00259` PS), ATP & WTA balanced (`+0.0050..0.0053`).
+  - **Where We Still Lose to Betfair / Pinnacle:**
+    1. **Rising / Thin-History Players `15–49` matches (`+0.02198` — 4.5× worse than Veterans!)** — missing Challenger/ITF point-level serve stats & young-player ascent priors (e.g., Eala, Prizmic, Kovacevic).
+    2. **Grass (`+0.00697`) & Bo5 Slams (`+0.00707` PS / `+0.00793` BF 2026)** — sparse grass history + mild Bo5 favorite under-confidence (`0.736` vs `0.748`).
+    3. **Heavy Favourites `0.90+` (`+0.00800, t = +2.61`, `FavMod 0.923` vs `Act 0.947`)** & injury/layoff comebacks (e.g. Berrettini).

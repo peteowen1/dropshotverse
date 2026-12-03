@@ -379,6 +379,8 @@ def build_pairwise_features_base(field_uids: list[str], ptab: pd.DataFrame, tour
     them until this refactor; keep it that way, don't re-fork it."""
     pairs_i, pairs_j = [], []
     recs = []
+    use_gh = os.environ.get("DSV_USE_GH_PHYSICS", "0") == "1"
+    gh_d1m, gh_d1v, gh_d2m, gh_d2v = [], [], [], []
     atp_not_grass = (tour == "atp") and (surface != "Grass")
     # Plain dicts instead of ptab.loc[] inside the 128x127 loop: the Series
     # indexing was 6.6M calls and 11% of a live run (ticket 40). Values are
@@ -393,7 +395,9 @@ def build_pairwise_features_base(field_uids: list[str], ptab: pd.DataFrame, tour
             pj = rows[j]
             p1, p2 = stu.predict_p1_p2(pi["state"], pj["state"], surface)
             p1c, p2c = min(max(p1, 1e-9), 1 - 1e-9), min(max(p2, 1e-9), 1 - 1e-9)
-            hier_dmean_diff = np.log(p1c / (1 - p1c)) - np.log(p2c / (1 - p2c))
+            d1_m = np.log(p1c / (1 - p1c))
+            d2_m = np.log(p2c / (1 - p2c))
+            hier_dmean_diff = d1_m - d2_m
             k_i, vk_i = pi["state"].get_kappa(surface)
             lm_i, vlm_i = pi["state"].get_lam(surface)
             k_j, vk_j = pj["state"].get_kappa(surface)
@@ -402,9 +406,13 @@ def build_pairwise_features_base(field_uids: list[str], ptab: pd.DataFrame, tour
             v2 = (pj["state"].v_a + vk_j) + (pi["state"].v_b + vlm_i)
             hier_dvar_diff = v1 - v2
             hier_dvar_sum = v1 + v2
-            p_hier = hm.p_match(p1, p2, best_of)
-            p_hier_c = min(max(p_hier, 1e-9), 1 - 1e-9)
-            hier_logit = np.log(p_hier_c / (1 - p_hier_c))
+            if use_gh:
+                gh_d1m.append(d1_m); gh_d1v.append(v1); gh_d2m.append(d2_m); gh_d2v.append(v2)
+                hier_logit = 0.0
+            else:
+                p_hier = hm.p_match(p1, p2, best_of)
+                p_hier_c = min(max(p_hier, 1e-9), 1 - 1e-9)
+                hier_logit = np.log(p_hier_c / (1 - p_hier_c))
 
             h2h_i, h2h_j = h2h_wins_before(h2h, i, j, date0)
 
@@ -443,7 +451,18 @@ def build_pairwise_features_base(field_uids: list[str], ptab: pd.DataFrame, tour
             pairs_i.append(i)
             pairs_j.append(j)
 
-    return pd.DataFrame(recs), pairs_i, pairs_j
+    df_out = pd.DataFrame(recs)
+    if use_gh and len(df_out) > 0:
+        from tennis_physics_gh import p_match_gh_vec
+        dt10 = (str(tourney_level) == "G") and (pd.Timestamp(date0).year >= 2022)
+        p_gh = p_match_gh_vec(
+            np.asarray(gh_d1m, dtype=np.float64), np.asarray(gh_d1v, dtype=np.float64),
+            np.asarray(gh_d2m, dtype=np.float64), np.asarray(gh_d2v, dtype=np.float64),
+            best_of=int(best_of), sigma_form=0.22, rho_form=0.85, deciding_tb_10=dt10,
+        )
+        p_ghc = np.clip(p_gh, 1e-6, 1.0 - 1e-6)
+        df_out["hier_logit_pwinner"] = np.log(p_ghc / (1.0 - p_ghc))
+    return df_out, pairs_i, pairs_j
 
 
 def build_pairwise_X(field_uids: list[str], ptab: pd.DataFrame, tour: str, surface: str, best_of: int,
