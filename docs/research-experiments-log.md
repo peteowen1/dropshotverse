@@ -58,3 +58,7 @@ Structured scientific ledger of strictly out-of-sample (OOS) match-prediction ex
   - **7-Year Pinnacle Closing ROI (`max_odds <= 8.0`):**
     - `edge >= 3pp`: `v6_R1 -91.2u (-0.68%)` → **`R1_L2_Lean +44.5u (+0.33%, n = 13,456)` (+135.7u swing!)**
     - `edge >= 5pp`: `v6_R1 +127.3u (+1.46%)` → **`R1_L2_Lean +191.6u (+2.21%, n = 8,689)` (+64.3u extra profit!)**
+
+- **2026 Clean Forward vs Betfair Exchange Closing (`dropshotdata/scripts/eval_v7_tennis_vs_betfair_2026.py`, `2,193` Betfair markets Jan–Mar 2026 -> `n = 346` verified, `100.00%` settlement agreement):**
+  - `R1_v7_PhysicsOffset`: `0.56101` vs Betfair Closing `0.55583` (`+0.00518`, `p = 0.411` — statistically indistinguishable from Betfair Exchange Closing!).
+  - **2026 Betfair Closing ROI (net of 2% commission, `max_odds <= 8.0`):** positive at every edge threshold — `>= 2pp` **`+0.65% (+1.49u)`** (vs Base `-1.24%`), `>= 3pp` **`+0.13% (+0.25u)`** (vs Base `-3.81%`), `>= 5pp` **`+2.05% (+2.36u)`** (vs Base `-0.77%`).
