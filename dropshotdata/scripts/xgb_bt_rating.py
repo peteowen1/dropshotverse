@@ -408,12 +408,10 @@ def build_pairwise_features_base(field_uids: list[str], ptab: pd.DataFrame, tour
 
             h2h_i, h2h_j = h2h_wins_before(h2h, i, j, date0)
 
+            # Keep NaN on missing serve/return form to match training (D-48 DSV_KEEP_ALL=1);
+            # only ATP non-Grass is explicitly zero-masked (round 15 targeted mask).
             serve_diff = 0.0 if atp_not_grass else (pi["serve_form"] - pj["serve_form"])
             return_diff = 0.0 if atp_not_grass else (pi["return_form"] - pj["return_form"])
-            if pd.isna(serve_diff):
-                serve_diff = 0.0
-            if pd.isna(return_diff):
-                return_diff = 0.0
 
             # elo_logit_pwinner: the standard Elo win-prob formula in logit
             # form - p=1/(1+10^(-d/400)) => logit(p)=(d/400)*ln(10) - exact,
