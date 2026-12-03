@@ -84,3 +84,11 @@ Structured scientific ledger of strictly out-of-sample (OOS) match-prediction ex
 - **Honest `v8` Surgical Ablation (`2020–2026` Pinnacle `n = 23,584`) & Leakage Lesson:**
   - *Leak Catch (`model-validation`):* Computing `days_since_last` in row order within tournament start date `date` leaked same-tournament round progression (`0.451` fake LL); caught immediately and fixed to update strictly AFTER all matches on `date` complete (`< date`).
   - Strictly-causal `R2_PlusLayoff`: `-0.00012` LL (`t = -0.93`, neutral/small); `R4_PlusBo5Tail`: improved `0.90+` heavy favs `-0.00164` (`0.21080 -> 0.20916`) and Bo5 `-0.00058` (`0.51003 -> 0.50945`), overall `-0.00003`. Confirms closing the `+0.022` rising-player cut requires **Challenger/ITF serve stats & Jun–Nov 2026 TML data** rather than extra tour-level polynomial terms.
+
+
+## 2026-12-04 (Round 5) — Event Importance (Pre-Slam Warm-Ups), High-Altitude Serve Physics & Deep 2026 Betfair Residuals
+
+- **Event Importance & Altitude (`2020–2026` Pinnacle `n = 23,584` + `2026` Betfair `R^2 = 0.9380`):**
+  - **High-Altitude (`>= 600m`: Madrid, Gstaad, Kitzbuhel, Bogota, Guadalajara, Mexico City, `n = 1,444`):** `alt_x_serve_diff` (`t = +2.62`) and `alt_x_ace_diff` (`t = +2.27`) confirmed — Pinnacle boosts big servers in thin air (now directly computable via `sportweather::sw_air_density_index()`!).
+  - **Pre-Slam Warm-Up Week (`n = 2,197`):** Already dead even with Pinnacle (`+0.00069, t = +0.23`); contrary to tanking lore, top-30 players who enter pre-Slam 250s win `67.0%` vs model `66.3%` (`t = +3.53`).
+  - **#1 Remaining Residual (both 7-yr Pinnacle AND 2026 Betfair):** `R1_v7` over-penalises `first_surf_diff` (`t = +21.14` PS / `+4.10` BF 2026) while under-weighting acute `min_3d_diff` (`t = -11.29` / `-3.61`), `log_rank_pts_diff` (`t = +13.99` / `+4.45`), and `ridge_bt_tot_diff` (`t = +10.58` / `+3.03`).
