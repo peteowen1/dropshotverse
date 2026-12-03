@@ -75,3 +75,12 @@ Structured scientific ledger of strictly out-of-sample (OOS) match-prediction ex
     1. **Rising / Thin-History Players `15–49` matches (`+0.02198` — 4.5× worse than Veterans!)** — missing Challenger/ITF point-level serve stats & young-player ascent priors (e.g., Eala, Prizmic, Kovacevic).
     2. **Grass (`+0.00697`) & Bo5 Slams (`+0.00707` PS / `+0.00793` BF 2026)** — sparse grass history + mild Bo5 favorite under-confidence (`0.736` vs `0.748`).
     3. **Heavy Favourites `0.90+` (`+0.00800, t = +2.61`, `FavMod 0.923` vs `Act 0.947`)** & injury/layoff comebacks (e.g. Berrettini).
+
+
+## 2026-12-04 (Round 4) — Full-Year 2026 Betfair Tennis Pull (`13,848` Markets) & Strictly-Causal `v8` Ablation
+
+- **Full-Year 2026 Betfair Tennis Pull (`C:/dev/local_odds_cache/betfair/betfair_tennis_2026_closing.parquet`, strictly outside git):** Downloaded & parsed **13,848 markets** (`12,237` clean 2-way `MATCH_ODDS`, `2026-01-01 to 2026-11-28`) in `10.5s` -> **`n = 983` verified 2026 matches (`99.80%` settlement agreement, Jan–May 2026; Jun–Nov waiting on TML refresh)**.
+  - **2026 Betfair (`n = 983`):** `M0_ConfigD 0.57810`, `R1_v7_PhysicsOffset 0.57996` vs Betfair `0.56939` (`+0.0087..+0.0106`); **both beat Betfair outright in April 2026 (`0.5774/0.5791` vs `0.5819`, `n = 115`)**; `R1_v7` is the only model with **positive 2026 Betfair ROI at `>= 3pp` (`+0.58%`, `n = 519`, net of 2% comm)** vs Base `-0.27%`.
+- **Honest `v8` Surgical Ablation (`2020–2026` Pinnacle `n = 23,584`) & Leakage Lesson:**
+  - *Leak Catch (`model-validation`):* Computing `days_since_last` in row order within tournament start date `date` leaked same-tournament round progression (`0.451` fake LL); caught immediately and fixed to update strictly AFTER all matches on `date` complete (`< date`).
+  - Strictly-causal `R2_PlusLayoff`: `-0.00012` LL (`t = -0.93`, neutral/small); `R4_PlusBo5Tail`: improved `0.90+` heavy favs `-0.00164` (`0.21080 -> 0.20916`) and Bo5 `-0.00058` (`0.51003 -> 0.50945`), overall `-0.00003`. Confirms closing the `+0.022` rising-player cut requires **Challenger/ITF serve stats & Jun–Nov 2026 TML data** rather than extra tour-level polynomial terms.
