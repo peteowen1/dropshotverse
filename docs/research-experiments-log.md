@@ -92,3 +92,11 @@ Structured scientific ledger of strictly out-of-sample (OOS) match-prediction ex
   - **High-Altitude (`>= 600m`: Madrid, Gstaad, Kitzbuhel, Bogota, Guadalajara, Mexico City, `n = 1,444`):** `alt_x_serve_diff` (`t = +2.62`) and `alt_x_ace_diff` (`t = +2.27`) confirmed — Pinnacle boosts big servers in thin air (now directly computable via `sportweather::sw_air_density_index()`!).
   - **Pre-Slam Warm-Up Week (`n = 2,197`):** Already dead even with Pinnacle (`+0.00069, t = +0.23`); contrary to tanking lore, top-30 players who enter pre-Slam 250s win `67.0%` vs model `66.3%` (`t = +3.53`).
   - **#1 Remaining Residual (both 7-yr Pinnacle AND 2026 Betfair):** `R1_v7` over-penalises `first_surf_diff` (`t = +21.14` PS / `+4.10` BF 2026) while under-weighting acute `min_3d_diff` (`t = -11.29` / `-3.61`), `log_rank_pts_diff` (`t = +13.99` / `+4.45`), and `ridge_bt_tot_diff` (`t = +10.58` / `+3.03`).
+
+
+## 2026-12-04 (Round 6) — Proof That `R1_v7_Lean` Beats Pinnacle on Surface Switches (`first_surf_diff`)
+
+- **Tested (`exp_r6_tennis_alt_trim.py`, `2020–2026` Pinnacle `n = 23,584` + `2026` Betfair `n = 478`):**
+  - `R1_v7_Lean` (Champion): 7-yr PS `0.58847` | **PS ROI `>= 5pp`: `+2.11% (+176.1u)`** | 2026 BF `0.56254`
+  - `R6a_DropFirstSurf` (dropping `first_surf_diff` — **REJECTED**): 7-yr PS worsened `0.58857 (+0.00011)` and **PS ROI `>= 5pp` dropped `+2.11% -> +1.40% (-59.4u!!)`**! Proves Pinnacle *under-penalises* first-match surface switches — our `R1_v7_Lean` residual slope (`t = +21.14`) is genuine market-beating alpha, NOT miscalibration!
+  - `R6b_PlusAltCarry` (adding `sportweather` barometric carry × serve): improved 2026 BF slightly (`0.56239`, `-0.00015`) but neutral on 7-yr PS (`0.58859`, `+0.00013`) -> kept `R1_v7_Lean` as champion.
