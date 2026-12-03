@@ -30,3 +30,18 @@ Structured scientific ledger of strictly out-of-sample (OOS) match-prediction ex
 1. **Zero-Day-Lag Weekly Ridge + Online Within-Tournament Bayes Update:** Market-residual regression on `CLEAN v6_Ensemble` still shows `ridge_bt_tot_diff` (`t = +32.34`) and `ridge_btf_diff` (`t = +12.37`) strongly positive because our initial Ridge snapshots ran every `21 days` (avg `10.5`-day lag, missing same-week rounds!). Moving to `step_days = 7` + 1-step online Laplace updates between Monday cutoffs (zero lag + within-tournament momentum) is the clearest path to close the remaining `+0.004` gap to Pinnacle.
 2. **Betfair Historical Tennis Closing Lines (`oddsdata::bf_historic_*`, `eventTypeId = "2"`):** Once `BETFAIR_SSOID` is refreshed, pull 2021–2026 Betfair Tennis closing LTP to restore a sharp post-Jan-2026 benchmark (after `tennis-data.co.uk` dropped Pinnacle `PSW/PSL`).
 3. **Wire 2D GH Physics into `xgb_bt_rating.py` & `inmatch_seeding.py`:** Replace plug-in `hm.p_match(p1, p2, best_of)` at `xgb_bt_rating.py:405` with `p_match_gh_vec`, and replace `bt_rating` Hard/R32 row-mean fallback with true surface-specific `ridge_bt` ratings.
+
+
+## 2026-12-03 (Round 2) — Tennis v7: Warm-Started 0-Day Online Laplace Ridge, Creative Features & `hist` Speedup
+
+- **Code:** `dropshotdata/scripts/ridge_tennis_ratings.py` (added warm-started `step_days=7` PCG + strictly-causal 0-day online 1-step Bayesian Laplace updates within each week/tournament), `dropshotdata/scripts/creative_tennis_features.py`, `dropshotdata/scripts/eval_v7_tennis_creative.py`.
+- **OOS Benchmark (`2019–2026`, `n = 27,692` Pinnacle / `30,049` Avg; strictly market-free inputs):**
+  - `M0_ConfigD_Base`: Pinnacle `0.59022` | Avg `0.58889`
+  - `M1_v6_Round1_Ens`: Pinnacle `0.58907` (`-0.00115`, `t = -4.28`) | Avg `0.58785` | Pinnacle capped `<= 8.0` ROI (`>= 5pp`): **`+138.6u (+1.35% ROI, n = 10,255)`**
+  - `M2_v7_Ridge0d_1seed` (`hist`, 72s for all 8 yrs): Pinnacle `0.58991` | Avg `0.58872`
+  - **`M3_v7_FatigueSurf_1seed` (+ 3d/14d/same-tournament minutes fatigue & 35d surface-transition adaptation — SHIPPED):** Pinnacle **`0.58963` (`-0.00028` vs `M2`, `-0.00059` vs Base solo)** | Avg **`0.58838` (`-0.00034` vs `M2`)**
+  - `M4_v7_ServeSpeed_1seed` (as-of court-speed × ace/1st/2nd-serve/DF/BP + within-tourney serve momentum + log rank-pts — **REJECTED**): Pinnacle `0.58993` (`+0.00002` vs `M2`, neutral/noisy)
+  - **`Ens_v6R1_M3` (OOS logit ensemble — NEW BEST):** Pinnacle **`0.58902` (`-0.00121` vs Base, `t = -3.96`, `+0.00498` behind Pinnacle closing `0.58404`)** | Avg **`0.58777` (`-0.00112` vs Base)** | Pinnacle + v7 blend `w = 0.2233` cuts Pinnacle LL by `-0.00045`.
+- **Market-Residual Signals Confirmed (`logit(PS) - logit(model)`):** `min_3d_diff` (`t = -11.13`), `tmin_diff` (`t = -10.21`), `surf30_diff` (`t = +8.93`), `first_surf_diff` (`t = -4.81`), `log_rank_pts_diff` (`t = +23.84`), `ridge_bt_tot_diff` (`t = +25.32`).
+- **Pipeline Speedup:** Warm-started weekly PCG (`0.30s/cutoff` across 1,190 cutoffs) + `tree_method="hist"` (`72–80s` for full 8-yr walk-forward, ~3–4× faster than exact).
+- **Highest-Value Missing Data:** Live TML bridge for Jun–Nov 2026, Challenger/ITF point-level serve stats, indoor/outdoor & venue altitude flags, and Betfair Tennis Historical (`eventTypeId=2`).
