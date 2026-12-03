@@ -45,3 +45,16 @@ Structured scientific ledger of strictly out-of-sample (OOS) match-prediction ex
 - **Market-Residual Signals Confirmed (`logit(PS) - logit(model)`):** `min_3d_diff` (`t = -11.13`), `tmin_diff` (`t = -10.21`), `surf30_diff` (`t = +8.93`), `first_surf_diff` (`t = -4.81`), `log_rank_pts_diff` (`t = +23.84`), `ridge_bt_tot_diff` (`t = +25.32`).
 - **Pipeline Speedup:** Warm-started weekly PCG (`0.30s/cutoff` across 1,190 cutoffs) + `tree_method="hist"` (`72–80s` for full 8-yr walk-forward, ~3–4× faster than exact).
 - **Highest-Value Missing Data:** Live TML bridge for Jun–Nov 2026, Challenger/ITF point-level serve stats, indoor/outdoor & venue altitude flags, and Betfair Tennis Historical (`eventTypeId=2`).
+
+
+## 2026-12-04 (/goal) — Tennis v7 Physics-Offset Residual Model (`R1_L2_Offset_Lean`: +2.21% Pinnacle ROI / +191.6u!)
+
+- **Code:** `dropshotdata/scripts/eval_v7_tennis_physics_offset.py` (clean antisymmetric L2-regularized logistic residual head trained strictly expanding year-by-year `2020–2026` on top of `L_v6` + `L_m3` using only the top orthogonal Pinnacle-residual signals: `ridge_bt_tot_diff`, `log_rank_pts_diff`, `min_3d_diff`, `tmin_diff`, `surf30_diff`, `first_surf_diff` — ZERO market inputs, runs in **5.1s**).
+- **Learned Physical Effects (2025 fold):** `min_3d_diff = -0.1185` (acute 3-day fatigue penalty), `first_surf_diff = -0.0493` (surface-switch penalty), `surf30_diff = +0.0176` (surface acclimatization bonus), `tmin_diff = +0.0812` (deep-run form once acute 3d fatigue is controlled).
+- **Strictly OOS Results (`2020–2026`, `n = 23,584` Pinnacle / `25,918` Avg):**
+  - `M0_ConfigD_Base`: Pinnacle `0.58958` | Avg `0.58801`
+  - `M1_v6_Round1_Ens`: Pinnacle `0.58850` (`-0.00108`, `t = -3.75`) | Avg `0.58706`
+  - **`R1_L2_Offset_Lean` (SHIPPED — NEW BEST):** Pinnacle **`0.58838` (`-0.00121` vs Base, `t = -3.28`, `+0.00516` behind Pinnacle closing)** | Avg **`0.58690` (`-0.00111` vs Base)**
+  - **7-Year Pinnacle Closing ROI (`max_odds <= 8.0`):**
+    - `edge >= 3pp`: `v6_R1 -91.2u (-0.68%)` → **`R1_L2_Lean +44.5u (+0.33%, n = 13,456)` (+135.7u swing!)**
+    - `edge >= 5pp`: `v6_R1 +127.3u (+1.46%)` → **`R1_L2_Lean +191.6u (+2.21%, n = 8,689)` (+64.3u extra profit!)**
