@@ -8,6 +8,7 @@ import challenger_serve_priors as csp
 import derivative_markets_gh as dmg
 import ingest_tml_2026 as tml
 import ingest_tennis_pbp as pbp
+import ingest_livetennisapi as lta
 import inplay_setbreak_gh as isb
 
 
@@ -95,6 +96,14 @@ def test_tml_validator():
     assert st["max_date"] == "2026-11-22"
     assert len(pbp.MCP_CORE_FILES) >= 6
     assert "tennis_MatchChartingProject" in pbp.MCP_BASE
+    pt_df = pd.DataFrame({
+        "match_id": [101], "sets_p1": [0], "sets_p2": [0],
+        "games_p1": ["[1]"], "games_p2": ["[0]"], "points_p1": ["0"], "points_p2": ["15"],
+        "server": [2], "is_tiebreak": [False], "timestamp_utc": ["2026-06-25 11:45:58"],
+    })
+    norm_pt = lta.normalise_points_df(pt_df)
+    assert norm_pt["match_id"].iloc[0] == "101"
+    assert bool(norm_pt["is_tiebreak"].iloc[0]) is False
 
 
 if __name__ == "__main__":
