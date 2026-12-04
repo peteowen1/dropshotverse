@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import challenger_serve_priors as csp
 import derivative_markets_gh as dmg
 import ingest_tml_2026 as tml
+import ingest_tennis_pbp as pbp
 import inplay_setbreak_gh as isb
 
 
@@ -92,6 +93,8 @@ def test_tml_validator():
     assert st["n_matches"] == 2
     assert st["serve_coverage"] == 1.0
     assert st["max_date"] == "2026-11-22"
+    assert len(pbp.MCP_CORE_FILES) >= 6
+    assert "tennis_MatchChartingProject" in pbp.MCP_BASE
 
 
 if __name__ == "__main__":
