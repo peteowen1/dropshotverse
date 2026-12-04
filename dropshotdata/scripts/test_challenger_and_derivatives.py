@@ -37,6 +37,33 @@ def test_derivatives_conservation_and_symmetry():
     assert (b5["exp_total_games"] > b3["exp_total_games"]).all()
 
 
+def test_match_seeded_set_betting_recovery_and_symmetry():
+    p_target = np.array([0.75, 0.25, 0.62, 0.38, 0.50])
+    base_spw = np.array([0.65, 0.65, 0.59, 0.59, 0.635])
+    ev = np.full(5, 0.04)
+
+    # Best of 3
+    sb3 = dmg.price_set_betting_from_match_prob(p_target, base_spw=base_spw, epistemic_var=ev, best_of=3)
+    s3 = sb3["p_2_0"] + sb3["p_2_1"] + sb3["p_1_2"] + sb3["p_0_2"]
+    assert np.allclose(s3, 1.0, atol=1e-10)
+    assert np.allclose(sb3["p_match"], p_target, atol=1e-5)
+    assert np.allclose(sb3["p_2_0"] + sb3["p_2_1"], p_target, atol=1e-5)
+    # Exact P1 <-> P2 orientation symmetry
+    assert abs(sb3["p_2_0"].iloc[0] - sb3["p_0_2"].iloc[1]) < 1e-10
+    assert abs(sb3["p_2_1"].iloc[0] - sb3["p_1_2"].iloc[1]) < 1e-10
+    assert abs(sb3["p_2_0"].iloc[2] - sb3["p_0_2"].iloc[3]) < 1e-10
+    assert abs(sb3["p_2_0"].iloc[4] - sb3["p_0_2"].iloc[4]) < 1e-10
+
+    # Best of 5
+    sb5 = dmg.price_set_betting_from_match_prob(p_target, base_spw=base_spw, epistemic_var=ev, best_of=5)
+    s5 = sb5["p_3_0"] + sb5["p_3_1"] + sb5["p_3_2"] + sb5["p_2_3"] + sb5["p_1_3"] + sb5["p_0_3"]
+    assert np.allclose(s5, 1.0, atol=1e-10)
+    assert np.allclose(sb5["p_match"], p_target, atol=1e-5)
+    assert abs(sb5["p_3_0"].iloc[0] - sb5["p_0_3"].iloc[1]) < 1e-10
+    assert abs(sb5["p_3_1"].iloc[0] - sb5["p_1_3"].iloc[1]) < 1e-10
+    assert abs(sb5["p_3_2"].iloc[0] - sb5["p_2_3"].iloc[1]) < 1e-10
+
+
 def test_challenger_serve_priors_causal():
     if not csp.DEFAULT_CHALL_DIR.exists():
         return
@@ -108,6 +135,7 @@ def test_tml_validator():
 
 if __name__ == "__main__":
     test_derivatives_conservation_and_symmetry()
+    test_match_seeded_set_betting_recovery_and_symmetry()
     test_challenger_serve_priors_causal()
     test_inplay_setbreak_symmetry_and_updating()
     test_tml_validator()

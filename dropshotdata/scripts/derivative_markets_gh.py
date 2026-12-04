@@ -189,3 +189,49 @@ def price_tennis_derivatives(
             out["exp_total_games"] += wij * (e_sets * eg_set)
 
     return pd.DataFrame(out)
+
+
+def price_set_betting_from_match_prob(
+    p_match_target: np.ndarray | float,
+    base_spw: np.ndarray | float = 0.635,
+    epistemic_var: np.ndarray | float = 0.04,
+    best_of: np.ndarray | int = 3,
+    sigma_form: float = 0.22,
+    rho_form: float = 0.85,
+    n_quad: int = 5,
+    n_iter: int = 24,
+) -> pd.DataFrame:
+    """Seed exact 2D GH derivative markets from any calibrated Match Odds probability.
+
+    Solves via vectorized bisection for the unique antisymmetric serve-point
+    log-odds split `(mu_base + delta, mu_base - delta)` whose 2D GH marginal
+    match win probability equals `p_match_target` (e.g. from `R1_v7_Lean`),
+    preserving exact `1e-10` orientation symmetry and 2D GH Straight-Sets vs
+    Deciding-Set physics.
+    """
+    pt = np.clip(np.atleast_1d(np.asarray(p_match_target, dtype=float)), 1e-4, 1.0 - 1e-4)
+    n = len(pt)
+    bs = np.clip(np.broadcast_to(np.asarray(base_spw, dtype=float), (n,)), 0.40, 0.80)
+    ev = np.broadcast_to(np.asarray(epistemic_var, dtype=float), (n,))
+    bo = np.broadcast_to(np.asarray(best_of, dtype=int), (n,))
+    mu0 = np.log(bs / (1.0 - bs))
+
+    lo = np.zeros(n, dtype=float)
+    hi = np.full(n, 2.5, dtype=float)
+    p_hi = np.maximum(pt, 1.0 - pt)
+    for _ in range(int(n_iter)):
+        mid = 0.5 * (lo + hi)
+        pm = price_tennis_derivatives(
+            mu0 + mid, ev, mu0 - mid, ev,
+            best_of=bo, sigma_form=sigma_form, rho_form=rho_form, n_quad=n_quad,
+        )["p_match"].values
+        go_up = pm < p_hi
+        lo = np.where(go_up, mid, lo)
+        hi = np.where(go_up, hi, mid)
+
+    delta_pos = np.where(np.abs(pt - 0.5) < 1e-12, 0.0, 0.5 * (lo + hi))
+    delta = np.where(pt >= 0.5, delta_pos, -delta_pos)
+    return price_tennis_derivatives(
+        mu0 + delta, ev, mu0 - delta, ev,
+        best_of=bo, sigma_form=sigma_form, rho_form=rho_form, n_quad=n_quad,
+    )
