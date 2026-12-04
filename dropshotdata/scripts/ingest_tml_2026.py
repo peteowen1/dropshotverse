@@ -15,7 +15,7 @@ import pandas as pd
 
 TML_URLS = {
     "atp": "https://stats.tennismylife.org/data/{year}.csv",
-    "wta": "https://stats.tennismylife.org/data/wta/{year}.csv",
+    "wta": "https://stats.tennismylife.org/data/{year}_wta.csv",
 }
 
 REQUIRED_COLS = [
