@@ -6,6 +6,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import challenger_serve_priors as csp
 import derivative_markets_gh as dmg
+import ingest_tml_2026 as tml
+import inplay_setbreak_gh as isb
 
 
 def test_derivatives_conservation_and_symmetry():
@@ -46,7 +48,55 @@ def test_challenger_serve_priors_causal():
         assert v["n"] >= 1
 
 
+def test_inplay_setbreak_symmetry_and_updating():
+    # Exact P1 <-> P2 symmetry at 1-0 vs 0-1 sets with swapped priors and serve stats
+    r1 = isb.update_setbreak_win_prob(
+        p1_prior=0.66, p2_prior=0.60, s1=1, s2=0,
+        sv_won_1=24, sv_tot_1=32, sv_won_2=18, sv_tot_2=34, best_of=3,
+    )
+    r2 = isb.update_setbreak_win_prob(
+        p1_prior=0.60, p2_prior=0.66, s1=0, s2=1,
+        sv_won_1=18, sv_tot_1=34, sv_won_2=24, sv_tot_2=32, best_of=3,
+    )
+    assert abs(r1["p_match_win"] - (1.0 - r2["p_match_win"])) < 1e-10
+    assert abs(r1["p_next_set"] - (1.0 - r2["p_next_set"])) < 1e-10
+
+    # Better observed serve performance raises posterior serve rate & win prob
+    r_hot = isb.update_setbreak_win_prob(
+        p1_prior=0.63, p2_prior=0.63, s1=1, s2=0,
+        sv_won_1=28, sv_tot_1=32, sv_won_2=18, sv_tot_2=32, best_of=3,
+    )
+    r_lucky = isb.update_setbreak_win_prob(
+        p1_prior=0.63, p2_prior=0.63, s1=1, s2=0,
+        sv_won_1=19, sv_tot_1=32, sv_won_2=22, sv_tot_2=32, best_of=3,
+    )
+    assert r_hot["p_match_win"] > r_lucky["p_match_win"]
+    assert r_hot["p1_post"] > 0.63
+    assert r_lucky["p1_post"] < 0.63
+    # Terminal bounds
+    assert isb.update_setbreak_win_prob(0.63, 0.63, s1=2, s2=0, best_of=3)["p_match_win"] == 1.0
+    assert isb.update_setbreak_win_prob(0.63, 0.63, s1=0, s2=3, best_of=5)["p_match_win"] == 0.0
+
+
+def test_tml_validator():
+    import pandas as pd
+    df = pd.DataFrame({
+        "tourney_date": [20260115, 20261122],
+        "surface": ["Hard", "Hard"],
+        "winner_name": ["A", "B"],
+        "loser_name": ["C", "D"],
+        "w_svpt": [70, 80], "w_1stWon": [40, 45], "w_2ndWon": [15, 18],
+        "l_svpt": [72, 76], "l_1stWon": [35, 38], "l_2ndWon": [14, 15],
+    })
+    st = tml.validate_tml_dataframe(df, tour="atp")
+    assert st["n_matches"] == 2
+    assert st["serve_coverage"] == 1.0
+    assert st["max_date"] == "2026-11-22"
+
+
 if __name__ == "__main__":
     test_derivatives_conservation_and_symmetry()
     test_challenger_serve_priors_causal()
+    test_inplay_setbreak_symmetry_and_updating()
+    test_tml_validator()
     print("test_challenger_and_derivatives.py: ALL TESTS PASSED!")
