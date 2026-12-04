@@ -64,6 +64,31 @@ def test_match_seeded_set_betting_recovery_and_symmetry():
     assert abs(sb5["p_3_2"].iloc[0] - sb5["p_2_3"].iloc[1]) < 1e-10
 
 
+def test_exact_discrete_games_and_handicaps_symmetry():
+    p_target = np.array([0.75, 0.25, 0.50])
+    # Swapping P1 <-> P2 with negated game handicap must give identical cover probability and identical total games!
+    g3 = dmg.price_tennis_games_and_handicaps(
+        p_target, total_line=22.5, handicap_p1=np.array([-3.5, 3.5, -2.5]),
+        base_spw=0.635, epistemic_var=0.04, best_of=3,
+    )
+    assert abs(g3["exp_total_games"].iloc[0] - g3["exp_total_games"].iloc[1]) < 1e-10
+    assert abs(g3["p_over_games"].iloc[0] - g3["p_over_games"].iloc[1]) < 1e-10
+    assert abs(g3["p_over_games"].iloc[0] + g3["p_under_games"].iloc[0] - 1.0) < 1e-12
+    assert abs(g3["exp_game_margin"].iloc[0] + g3["exp_game_margin"].iloc[1]) < 1e-10
+    # P(M1 - 3.5 > 0) for p=0.75 == 1 - P(M2 + 3.5 > 0) for p=0.25 (since M2 = -M1 and half-integer has zero push!)
+    assert abs(g3["p_cover_handicap"].iloc[0] - (1.0 - g3["p_cover_handicap"].iloc[1])) < 1e-10
+    assert abs(g3["exp_game_margin"].iloc[2]) < 1e-10
+    assert 18.0 < g3["exp_total_games"].iloc[2] < 27.0
+
+    # Bo5 must produce more expected games than Bo3
+    g5 = dmg.price_tennis_games_and_handicaps(
+        p_target, total_line=37.5, handicap_p1=np.array([-4.5, 4.5, -2.5]),
+        base_spw=0.635, epistemic_var=0.04, best_of=5,
+    )
+    assert (g5["exp_total_games"] > g3["exp_total_games"] + 8.0).all()
+    assert abs(g5["p_cover_handicap"].iloc[0] - (1.0 - g5["p_cover_handicap"].iloc[1])) < 1e-10
+
+
 def test_challenger_serve_priors_causal():
     if not csp.DEFAULT_CHALL_DIR.exists():
         return
@@ -136,6 +161,7 @@ def test_tml_validator():
 if __name__ == "__main__":
     test_derivatives_conservation_and_symmetry()
     test_match_seeded_set_betting_recovery_and_symmetry()
+    test_exact_discrete_games_and_handicaps_symmetry()
     test_challenger_serve_priors_causal()
     test_inplay_setbreak_symmetry_and_updating()
     test_tml_validator()

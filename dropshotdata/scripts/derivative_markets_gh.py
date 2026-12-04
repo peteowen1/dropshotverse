@@ -13,6 +13,255 @@ import pandas as pd
 import tennis_physics_gh as gh
 
 
+def _set_score_pmf_vec(
+    p_hold_1: np.ndarray,
+    p_hold_2: np.ndarray,
+    p_tb_win_1: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Exact discrete single-set PMF over total games (6..13) and game margin (-6..+6).
+
+    Returns `(w_tot, l_tot, w_mrg, l_mrg)` where:
+      - `w_tot[n, g]`: P(P1 wins set with total games = g), g in 0..13
+      - `l_tot[n, g]`: P(P2 wins set with total games = g), g in 0..13
+      - `w_mrg[n, m+6]`: P(P1 wins set with game margin g1 - g2 = m), m in -6..+6
+      - `l_mrg[n, m+6]`: P(P2 wins set with game margin g1 - g2 = m), m in -6..+6
+    Averaged over both coin-toss first-server orders for exact P1 <-> P2 symmetry.
+    """
+    n = len(p_hold_1)
+    w_tot = np.zeros((n, 14), dtype=float)
+    l_tot = np.zeros((n, 14), dtype=float)
+    w_mrg = np.zeros((n, 13), dtype=float)
+    l_mrg = np.zeros((n, 13), dtype=float)
+
+    for first_srv in (0, 1):
+        dp = np.zeros((7, 7, n), dtype=float)
+        dp[0, 0, :] = 1.0
+        for g1 in range(7):
+            for g2 in range(7):
+                if g1 == 6 and g2 <= 4:
+                    m_mass = 0.5 * dp[g1, g2]
+                    w_tot[:, g1 + g2] += m_mass
+                    w_mrg[:, (g1 - g2) + 6] += m_mass
+                    continue
+                if g2 == 6 and g1 <= 4:
+                    m_mass = 0.5 * dp[g1, g2]
+                    l_tot[:, g1 + g2] += m_mass
+                    l_mrg[:, (g1 - g2) + 6] += m_mass
+                    continue
+                if g1 == 6 and g2 == 6:
+                    continue
+                if g1 == 6 and g2 == 5:
+                    srv1 = ((g1 + g2 + first_srv) % 2) == 0
+                    pw1 = p_hold_1 if srv1 else (1.0 - p_hold_2)
+                    m75 = 0.5 * dp[6, 5] * pw1
+                    w_tot[:, 12] += m75
+                    w_mrg[:, 2 + 6] += m75
+                    dp[6, 6] += dp[6, 5] * (1.0 - pw1)
+                    continue
+                if g1 == 5 and g2 == 6:
+                    srv1 = ((g1 + g2 + first_srv) % 2) == 0
+                    pw1 = p_hold_1 if srv1 else (1.0 - p_hold_2)
+                    m57 = 0.5 * dp[5, 6] * (1.0 - pw1)
+                    l_tot[:, 12] += m57
+                    l_mrg[:, -2 + 6] += m57
+                    dp[6, 6] += dp[5, 6] * pw1
+                    continue
+                mass = dp[g1, g2]
+                if not np.any(mass):
+                    continue
+                srv1 = ((g1 + g2 + first_srv) % 2) == 0
+                pw1 = p_hold_1 if srv1 else (1.0 - p_hold_2)
+                dp[g1 + 1, g2] += mass * pw1
+                dp[g1, g2 + 1] += mass * (1.0 - pw1)
+
+        tb_mass = 0.5 * dp[6, 6]
+        w_tb = tb_mass * p_tb_win_1
+        l_tb = tb_mass * (1.0 - p_tb_win_1)
+        w_tot[:, 13] += w_tb
+        l_tot[:, 13] += l_tb
+        w_mrg[:, 1 + 6] += w_tb
+        l_mrg[:, -1 + 6] += l_tb
+
+    return w_tot, l_tot, w_mrg, l_mrg
+
+
+def _conv_batch(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Exact discrete 1D convolution along axis=1 for a batch `(n, L1)` and `(n, L2)`."""
+    n, l1 = a.shape
+    l2 = b.shape[1]
+    out = np.zeros((n, l1 + l2 - 1), dtype=float)
+    for k in range(l2):
+        bk = b[:, k : k + 1]
+        if np.any(bk):
+            out[:, k : k + l1] += a * bk
+    return out
+
+
+def price_tennis_games_and_handicaps(
+    p_match_target: np.ndarray | float,
+    total_line: np.ndarray | float = 22.5,
+    handicap_p1: np.ndarray | float = -2.5,
+    base_spw: np.ndarray | float = 0.635,
+    epistemic_var: np.ndarray | float = 0.04,
+    best_of: np.ndarray | int = 3,
+    sigma_form: float = 0.22,
+    rho_form: float = 0.85,
+    n_quad: int = 5,
+    n_iter: int = 24,
+) -> pd.DataFrame:
+    """Exact discrete 2D GH pricer for Tennis Total Games O/U & Game Handicap.
+
+    Match-seeded from any calibrated `p_match_target` (so marginal match odds,
+    set betting, total games Over/Under, and game handicap are 100% mutually
+    coherent with zero Monte Carlo noise and exact `1e-10` P1 <-> P2 symmetry).
+
+    Sign convention for `handicap_p1`:
+      Player 1 covers `handicap_p1` iff `(games_p1 - games_p2) + handicap_p1 > 0`
+      (e.g. `-3.5` requires P1 to win by 4+ games; `+3.5` allows P1 to lose by up to 3 games).
+    """
+    pt = np.clip(np.atleast_1d(np.asarray(p_match_target, dtype=float)), 1e-4, 1.0 - 1e-4)
+    n = len(pt)
+    tl = np.broadcast_to(np.asarray(total_line, dtype=float), (n,))
+    hc = np.broadcast_to(np.asarray(handicap_p1, dtype=float), (n,))
+    bs = np.clip(np.broadcast_to(np.asarray(base_spw, dtype=float), (n,)), 0.40, 0.80)
+    ev = np.broadcast_to(np.asarray(epistemic_var, dtype=float), (n,))
+    bo = np.broadcast_to(np.asarray(best_of, dtype=int), (n,))
+    mu0 = np.log(bs / (1.0 - bs))
+
+    # Exact symmetric bisection matching price_set_betting_from_match_prob
+    lo = np.zeros(n, dtype=float)
+    hi = np.full(n, 2.5, dtype=float)
+    p_hi = np.maximum(pt, 1.0 - pt)
+    for _ in range(int(n_iter)):
+        mid = 0.5 * (lo + hi)
+        pm = price_tennis_derivatives(
+            mu0 + mid, ev, mu0 - mid, ev,
+            best_of=bo, sigma_form=sigma_form, rho_form=rho_form, n_quad=n_quad,
+        )["p_match"].values
+        go_up = pm < p_hi
+        lo = np.where(go_up, mid, lo)
+        hi = np.where(go_up, hi, mid)
+    delta_pos = np.where(np.abs(pt - 0.5) < 1e-12, 0.0, 0.5 * (lo + hi))
+    delta = np.where(pt >= 0.5, delta_pos, -delta_pos)
+    m1 = mu0 + delta
+    m2 = mu0 - delta
+
+    x, w = np.polynomial.hermite.hermgauss(n_quad)
+    z = np.sqrt(2.0) * x
+    w = w / np.sqrt(np.pi)
+    s1 = np.sqrt(np.maximum(ev + sigma_form ** 2, 1e-9))
+    s2 = s1
+    rho_eff = np.clip(rho_form * (sigma_form ** 2) / np.maximum(s1 * s2, 1e-9), -0.99, 0.99)
+    a_pos = np.sqrt(0.5 * (1.0 + rho_eff))
+    a_neg = np.sqrt(0.5 * (1.0 - rho_eff))
+
+    # Total games support: 0..65 (len 66); Game margin support: -30..+30 (offset +30, len 61)
+    pmf_tot = np.zeros((n, 66), dtype=float)
+    pmf_mrg = np.zeros((n, 61), dtype=float)
+    is5 = bo == 5
+
+    for i in range(n_quad):
+        for j in range(n_quad):
+            wij = w[i] * w[j]
+            z1 = a_pos * z[i] + a_neg * z[j]
+            z2 = a_pos * z[i] - a_neg * z[j]
+            p1 = gh.sigmoid_vec(m1 + s1 * z1)
+            p2 = gh.sigmoid_vec(m2 + s2 * z2)
+            h1 = gh.p_game_vec(p1)
+            h2 = gh.p_game_vec(p2)
+            ptb = gh.p_tiebreak_vec(p1, p2)
+
+            wt, lt, wm, lm = _set_score_pmf_vec(h1, h2, ptb)
+
+            # Convolve 2 sets (len 27 for tot, 25 for mrg) and 3 sets (len 40 for tot, 37 for mrg)
+            wt2 = _conv_batch(wt, wt)
+            lt2 = _conv_batch(lt, lt)
+            wm2 = _conv_batch(wm, wm)
+            lm2 = _conv_batch(lm, lm)
+
+            # Bo3: 2-0 (wt2), 0-2 (lt2), 2-1 (2 * wt2 * lt), 1-2 (2 * lt2 * wt)
+            wt2_lt = _conv_batch(wt2, lt)
+            lt2_wt = _conv_batch(lt2, wt)
+            wm2_lm = _conv_batch(wm2, lm)
+            lm2_wm = _conv_batch(lm2, wm)
+
+            bo3_tot = np.zeros((n, 66), dtype=float)
+            bo3_tot[:, :27] += wt2 + lt2
+            bo3_tot[:, :40] += 2.0 * (wt2_lt + lt2_wt)
+
+            bo3_mrg = np.zeros((n, 61), dtype=float)
+            # 2-set margin shifted by +12 -> place at offset +30-12 = 18..42
+            bo3_mrg[:, 18:43] += wm2 + lm2
+            # 3-set margin shifted by +18 -> place at offset +30-18 = 12..48
+            bo3_mrg[:, 12:49] += 2.0 * (wm2_lm + lm2_wm)
+
+            if np.any(is5):
+                wt3 = _conv_batch(wt2, wt)
+                lt3 = _conv_batch(lt2, lt)
+                wm3 = _conv_batch(wm2, wm)
+                lm3 = _conv_batch(lm2, lm)
+                wt3_lt = _conv_batch(wt3, lt)
+                lt3_wt = _conv_batch(lt3, wt)
+                wm3_lm = _conv_batch(wm3, lm)
+                lm3_wm = _conv_batch(lm3, wm)
+                wt3_lt2 = _conv_batch(wt3, lt2)
+                lt3_wt2 = _conv_batch(lt3, wt2)
+                wm3_lm2 = _conv_batch(wm3, lm2)
+                lm3_wm2 = _conv_batch(lm3, wm2)
+
+                bo5_tot = np.zeros((n, 66), dtype=float)
+                bo5_tot[:, :40] += wt3 + lt3
+                bo5_tot[:, :53] += 3.0 * (wt3_lt + lt3_wt)
+                bo5_tot[:, :66] += 6.0 * (wt3_lt2 + lt3_wt2)
+
+                bo5_mrg = np.zeros((n, 61), dtype=float)
+                bo5_mrg[:, 12:49] += wm3 + lm3
+                bo5_mrg[:, 6:55] += 3.0 * (wm3_lm + lm3_wm)
+                bo5_mrg[:, 0:61] += 6.0 * (wm3_lm2 + lm3_wm2)
+
+                pmf_tot += wij * np.where(is5[:, None], bo5_tot, bo3_tot)
+                pmf_mrg += wij * np.where(is5[:, None], bo5_mrg, bo3_mrg)
+            else:
+                pmf_tot += wij * bo3_tot
+                pmf_mrg += wij * bo3_mrg
+
+    # Normalize tiny truncation/rounding drift
+    pmf_tot = pmf_tot / np.maximum(pmf_tot.sum(axis=1, keepdims=True), 1e-12)
+    pmf_mrg = pmf_mrg / np.maximum(pmf_mrg.sum(axis=1, keepdims=True), 1e-12)
+
+    g_vals = np.arange(66, dtype=float)[None, :]
+    m_vals = (np.arange(61, dtype=float) - 30.0)[None, :]
+
+    exp_tot = (pmf_tot * g_vals).sum(axis=1)
+    sd_tot = np.sqrt(np.maximum(0.0, (pmf_tot * (g_vals - exp_tot[:, None]) ** 2).sum(axis=1)))
+    exp_mrg = (pmf_mrg * m_vals).sum(axis=1)
+    sd_mrg = np.sqrt(np.maximum(0.0, (pmf_mrg * (m_vals - exp_mrg[:, None]) ** 2).sum(axis=1)))
+
+    # Exact Over/Under & Handicap cover (push-adjusted for integer lines via 0.5 push split!)
+    p_over = (pmf_tot * (g_vals > tl[:, None] + 1e-9)).sum(axis=1)
+    p_push_tot = (pmf_tot * (np.abs(g_vals - tl[:, None]) <= 1e-9)).sum(axis=1)
+    p_under = (pmf_tot * (g_vals < tl[:, None] - 1e-9)).sum(axis=1)
+    # Push-excluded (money-back) Over probability for clean betting/pricing
+    p_over_ex_push = p_over / np.maximum(1.0 - p_push_tot, 1e-12)
+
+    p_cov = (pmf_mrg * (m_vals + hc[:, None] > 1e-9)).sum(axis=1)
+    p_push_hc = (pmf_mrg * (np.abs(m_vals + hc[:, None]) <= 1e-9)).sum(axis=1)
+    p_cov_ex_push = p_cov / np.maximum(1.0 - p_push_hc, 1e-12)
+
+    return pd.DataFrame({
+        "p_match": pt,
+        "exp_total_games": exp_tot,
+        "sd_total_games": sd_tot,
+        "p_over_games": p_over_ex_push,
+        "p_under_games": 1.0 - p_over_ex_push,
+        "p_push_games": p_push_tot,
+        "exp_game_margin": exp_mrg,
+        "sd_game_margin": sd_mrg,
+        "p_cover_handicap": p_cov_ex_push,
+        "p_push_handicap": p_push_hc,
+    })
+
+
 def _set_dist_vec(p_hold_1: np.ndarray, p_hold_2: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Exact single-set distribution via DP on game scores (g1, g2) in 0..6.
 
