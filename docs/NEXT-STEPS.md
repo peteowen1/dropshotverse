@@ -214,13 +214,12 @@ Roughly 6.5 hours total, ~1.3 GB, about 944 matches a year.
    00:05 (D-47)**, with the debutant case (NaN, learned) and the second
    retrain (D-48 keep-all, D-49 rust, D-50). Republish the model-inputs
    Release and PR are in the same session.
-5. **Watch the first scheduled runs on the new bag**: laptop task 00:34 AEST
-   2026-09-10 (the 00:04 run failed inside the swap window, by design) and
-   `ratings-refresh.yml` at 06:00 UTC, which must fetch the republished
-   Release or the ratings page's BT column reverts overnight.
+5. ~~**Watch the first scheduled runs on the new bag**~~ — EXPIRED (monday
+   sweep 2026-10-29): those runs were 2026-09-10, seven weeks ago.
 6. **Rust refinements, only if the comeback slice keeps rewarding it**: weight
    a match by sets or games played, and by whether it was won. D-49.
-7. **Issue #44: take the China Open off the published forecast.** Nothing
+7. EXPIRED (monday sweep 2026-11-23): issue #44 was closed 2026-10-27. Text kept for the Validate-step note.
+   **Issue #44: take the China Open off the published forecast.** Nothing
    writes until a run happens. Dispatch `event-forecast.yml` with group `1020`:
    a started event is not forecast, the three files are pruned to empty, and the
    run ends 0 with no model work. Two things stand in the way: the Validate step
@@ -269,9 +268,12 @@ Roughly 6.5 hours total, ~1.3 GB, about 944 matches a year.
    offset was absorbing half of every match's form; fixed with
    `DSV_SURF_RW_SCALE=0.0`. Standalone point model 0.745 -> 0.698; through
    XGBoost, aggregate unchanged, tail rows better. Issue #1 can close on this.
-8. **[#2](https://github.com/peteowen1/dropshotverse/issues/2)** — the WTA
+8. ~~**[#2](https://github.com/peteowen1/dropshotverse/issues/2)** — the WTA
    public live-scores API. Its in-play fields have never been observed
-   populating.
+   populating.~~ — **ANSWERED 2026-11-17 (D-61)**: `Serve`, `PointA`/`PointB`
+   populate for a `P` match; the feed can roll back, so pick the newest
+   `LastUpdated`. Tiebreak points and non-`P` states still unseen. Nothing is
+   built on it yet.
 9. ~~**`DropshotverseUSOpenCapture` exits 1 intermittently.**~~ — **FIXED
    2026-09-06**: a `ConnectionResetError` mid-read escaped `fetch()`'s retry
    (it is an `OSError`, not a `URLError`) and killed the sweep. Now retried.
@@ -294,6 +296,9 @@ Roughly 6.5 hours total, ~1.3 GB, about 944 matches a year.
     on its next run with the bridge fix.
 
 ## Live deadlines (absolute dates)
+
+> EXPIRED (monday sweep 2026-11-23): the two 2026-09-13 US Open items below are ten weeks past. Whether the
+> post-final rebuild of `usopen_2026_points.parquet` was run was not checked; if arm D still matters, re-date it.
 
 - **2026-09-13, after the final** — rebuild `usopen_2026_points.parquet`
   (`python build_point_table.py`) and re-run `screen_inmatch_seeded.py` then
