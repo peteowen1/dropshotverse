@@ -126,7 +126,7 @@ jobs:
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "::error::Cloudflare secrets not set"; exit 1
           fi
-          npm install -g wrangler
+          npm install -g wrangler@4
           for attempt in 1 2 3; do
             wrangler r2 object put inthegame-data/tennis/ratings.parquet --file dropshotdata/blog/ratings.parquet --cache-control "public, max-age=300" --remote && break
             echo "::warning::upload attempt $attempt failed"; sleep $(( 2 ** attempt ))

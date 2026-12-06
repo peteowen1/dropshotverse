@@ -131,7 +131,7 @@ jobs:
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "::error::Cloudflare secrets not set"; exit 1
           fi
-          npm install -g wrangler
+          npm install -g wrangler@4
           # Three files now, not one: upcoming_draw.json and
           # upcoming_pairwise.parquet (2026-09-15) are the estimated bracket
           # and per-round pairwise matrix a blog page needs to render more
