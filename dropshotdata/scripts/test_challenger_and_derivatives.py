@@ -91,17 +91,41 @@ def test_exact_discrete_games_and_handicaps_symmetry():
 
 
 def test_v7_live_matchup_pricer_antisymmetry_and_setbetting():
-    r1 = {"ridge_bt_overall": 1.60, "ridge_bt_hard": 0.25, "ridge_bt_clay": -0.10, "ridge_bt_grass": 0.15, "ridge_bt_var": 0.03}
-    r2 = {"ridge_bt_overall": 0.85, "ridge_bt_hard": -0.05, "ridge_bt_clay": 0.30, "ridge_bt_grass": -0.10, "ridge_bt_var": 0.05}
+    r1 = {"ridge_bt_overall": 1.60, "ridge_bt_hard": 0.25, "ridge_bt_clay": -0.10, "ridge_bt_grass": 0.15, "ridge_bt_fast_delta": 0.08, "ridge_bt_var": 0.03}
+    r2 = {"ridge_bt_overall": 0.85, "ridge_bt_hard": -0.05, "ridge_bt_clay": 0.30, "ridge_bt_grass": -0.10, "ridge_bt_fast_delta": -0.04, "ridge_bt_var": 0.05}
     m12 = ev7.price_v7_matchup(r1, r2, tour="wta", surface="Hard", best_of=3)
     m21 = ev7.price_v7_matchup(r2, r1, tour="wta", surface="Hard", best_of=3)
     assert abs(m12["p_win_1"] + m21["p_win_1"] - 1.0) < 1e-12
     assert abs(m12["p_2_0"] + m12["p_2_1"] + m12["p_1_2"] + m12["p_0_2"] - 1.0) < 1e-10
     assert abs(m12["p_2_0"] - m21["p_0_2"]) < 1e-10
     assert abs(m12["p_2_1"] - m21["p_1_2"]) < 1e-10
+    # Calibrated ~2.03x logit scale + fast_delta should price a +1.05 ridge gap well above 85% (not ~73% unscaled)
+    assert m12["p_win_1"] > 0.85
     # Clay should narrow the gap since r2 is stronger on clay
     m_clay = ev7.price_v7_matchup(r1, r2, tour="wta", surface="Clay", best_of=3)
     assert m_clay["p_win_1"] < m12["p_win_1"]
+    # Positive fast_delta form boosts win prob monotonically
+    r1_cold = dict(r1, ridge_bt_fast_delta=-0.08)
+    assert ev7.price_v7_matchup(r1, r2, tour="atp", surface="Hard")["p_win_1"] > ev7.price_v7_matchup(r1_cold, r2, tour="atp", surface="Hard")["p_win_1"]
+    # Faster surface / CPI proxy (Grass / fast Hard CPI) increases tiebreak prob & expected games over Clay
+    eq1 = {"ridge_bt_overall": 0.50, "ridge_bt_hard": 0.0, "ridge_bt_clay": 0.0, "ridge_bt_grass": 0.0, "ridge_bt_var": 0.04}
+    m_clay_eq = ev7.price_v7_matchup(eq1, eq1, tour="atp", surface="Clay", best_of=3)
+    m_grass_eq = ev7.price_v7_matchup(eq1, eq1, tour="atp", surface="Grass", best_of=3)
+    assert m_grass_eq["p_tiebreak_match"] > m_clay_eq["p_tiebreak_match"]
+    assert m_grass_eq["exp_total_games"] > m_clay_eq["exp_total_games"]
+    m_fast_cpi = ev7.price_v7_matchup(eq1, eq1, tour="atp", surface="Hard", tourney_cpi_spw=0.665)
+    m_slow_cpi = ev7.price_v7_matchup(eq1, eq1, tour="atp", surface="Hard", tourney_cpi_spw=0.620)
+    assert m_fast_cpi["p_tiebreak_match"] > m_slow_cpi["p_tiebreak_match"]
+
+
+def test_v7_market_overlay_antisymmetry_and_direction():
+    p_a = ev7.adjust_tennis_market_overlay(0.55, age_diff=-6.0, qual_diff=1.0, ll_diff=0.0)
+    p_b = ev7.adjust_tennis_market_overlay(0.45, age_diff=6.0, qual_diff=-1.0, ll_diff=0.0)
+    assert abs(p_a + p_b - 1.0) < 1e-12
+    # Younger player + qualifier sharpness should lift prob above market
+    assert p_a > 0.55
+    # Zero diffs must be an exact identity
+    assert abs(ev7.adjust_tennis_market_overlay(0.62) - 0.62) < 1e-12
 
 
 def test_challenger_serve_priors_causal():
@@ -177,6 +201,8 @@ if __name__ == "__main__":
     test_derivatives_conservation_and_symmetry()
     test_match_seeded_set_betting_recovery_and_symmetry()
     test_exact_discrete_games_and_handicaps_symmetry()
+    test_v7_live_matchup_pricer_antisymmetry_and_setbetting()
+    test_v7_market_overlay_antisymmetry_and_direction()
     test_challenger_serve_priors_causal()
     test_inplay_setbreak_symmetry_and_updating()
     test_tml_validator()

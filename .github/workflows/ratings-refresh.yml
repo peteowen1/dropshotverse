@@ -147,6 +147,13 @@ jobs:
               [ $attempt -eq 3 ] && exit 1
             done
           fi
+          if [ -f dropshotdata/blog/v7_tourney_cpi.parquet ]; then
+            for attempt in 1 2 3; do
+              wrangler r2 object put inthegame-data/tennis/v7_tourney_cpi.parquet --file dropshotdata/blog/v7_tourney_cpi.parquet --cache-control "public, max-age=300" --remote && break
+              echo "::warning::v7 CPI upload attempt $attempt failed"; sleep $(( 2 ** attempt ))
+              [ $attempt -eq 3 ] && exit 1
+            done
+          fi
 
       - name: Verify the published copy
         if: ${{ !inputs.dry_run }}
