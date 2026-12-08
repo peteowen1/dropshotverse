@@ -107,6 +107,15 @@ def test_v7_live_matchup_pricer_antisymmetry_and_setbetting():
     # Positive fast_delta form boosts win prob monotonically
     r1_cold = dict(r1, ridge_bt_fast_delta=-0.08)
     assert ev7.price_v7_matchup(r1, r2, tour="atp", surface="Hard")["p_win_1"] > ev7.price_v7_matchup(r1_cold, r2, tour="atp", surface="Hard")["p_win_1"]
+    # Faster surface / CPI proxy (Grass / fast Hard CPI) increases tiebreak prob & expected games over Clay
+    eq1 = {"ridge_bt_overall": 0.50, "ridge_bt_hard": 0.0, "ridge_bt_clay": 0.0, "ridge_bt_grass": 0.0, "ridge_bt_var": 0.04}
+    m_clay_eq = ev7.price_v7_matchup(eq1, eq1, tour="atp", surface="Clay", best_of=3)
+    m_grass_eq = ev7.price_v7_matchup(eq1, eq1, tour="atp", surface="Grass", best_of=3)
+    assert m_grass_eq["p_tiebreak_match"] > m_clay_eq["p_tiebreak_match"]
+    assert m_grass_eq["exp_total_games"] > m_clay_eq["exp_total_games"]
+    m_fast_cpi = ev7.price_v7_matchup(eq1, eq1, tour="atp", surface="Hard", tourney_cpi_spw=0.665)
+    m_slow_cpi = ev7.price_v7_matchup(eq1, eq1, tour="atp", surface="Hard", tourney_cpi_spw=0.620)
+    assert m_fast_cpi["p_tiebreak_match"] > m_slow_cpi["p_tiebreak_match"]
 
 
 def test_v7_market_overlay_antisymmetry_and_direction():
