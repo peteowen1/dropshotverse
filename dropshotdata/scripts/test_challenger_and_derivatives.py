@@ -10,6 +10,7 @@ import ingest_tml_2026 as tml
 import ingest_tennis_pbp as pbp
 import ingest_livetennisapi as lta
 import inplay_setbreak_gh as isb
+import export_v7_live_ratings as ev7
 
 
 def test_derivatives_conservation_and_symmetry():
@@ -87,6 +88,20 @@ def test_exact_discrete_games_and_handicaps_symmetry():
     )
     assert (g5["exp_total_games"] > g3["exp_total_games"] + 8.0).all()
     assert abs(g5["p_cover_handicap"].iloc[0] - (1.0 - g5["p_cover_handicap"].iloc[1])) < 1e-10
+
+
+def test_v7_live_matchup_pricer_antisymmetry_and_setbetting():
+    r1 = {"ridge_bt_overall": 1.60, "ridge_bt_hard": 0.25, "ridge_bt_clay": -0.10, "ridge_bt_grass": 0.15, "ridge_bt_var": 0.03}
+    r2 = {"ridge_bt_overall": 0.85, "ridge_bt_hard": -0.05, "ridge_bt_clay": 0.30, "ridge_bt_grass": -0.10, "ridge_bt_var": 0.05}
+    m12 = ev7.price_v7_matchup(r1, r2, tour="wta", surface="Hard", best_of=3)
+    m21 = ev7.price_v7_matchup(r2, r1, tour="wta", surface="Hard", best_of=3)
+    assert abs(m12["p_win_1"] + m21["p_win_1"] - 1.0) < 1e-12
+    assert abs(m12["p_2_0"] + m12["p_2_1"] + m12["p_1_2"] + m12["p_0_2"] - 1.0) < 1e-10
+    assert abs(m12["p_2_0"] - m21["p_0_2"]) < 1e-10
+    assert abs(m12["p_2_1"] - m21["p_1_2"]) < 1e-10
+    # Clay should narrow the gap since r2 is stronger on clay
+    m_clay = ev7.price_v7_matchup(r1, r2, tour="wta", surface="Clay", best_of=3)
+    assert m_clay["p_win_1"] < m12["p_win_1"]
 
 
 def test_challenger_serve_priors_causal():
