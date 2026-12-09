@@ -1,25 +1,28 @@
-"""Export Dropshotverse v7 Live Ratings & 2D GH Set-Betting Matchup Pricer.
+"""Export Dropshotverse v7.2 R1_L2_Offset_Lean Live Ratings & 2D GH Set-Betting Matchup Pricer.
 
-Produces `dropshotdata/blog/v7_ratings.parquet` using the OOS-proven v7
-Two-Horizon Ridge Bradley-Terry + Surface Offset model (`ridge_tennis_ratings.py`)
-across BOTH ATP and WTA (including Challengers/Qualifiers/ITF in the joint graph),
-and provides `price_v7_matchup()` pairing exact epistemic-variance-attenuated
-win probabilities with 2D Gauss-Hermite Set Betting (`derivative_markets_gh.py`).
+Produces `dropshotdata/blog/v7_ratings.parquet` using BOTH:
+  1. OOS-proven Two-Horizon Ridge Bradley-Terry + Surface Offset + Ridge Serve/Return
+     (`ridge_tennis_ratings.py`) across ATP and WTA (Tour + Challengers + Qualifiers), AND
+  2. Full per-player state required by the frozen `R1_L2_Offset_Lean` composite
+     (`dropshotdata/blog/v7_r1_lean_models/`: Elo, Set/Game Elo, Hierarchical Serve/Return
+     posterior, Playstyle form, Rank points, and decayed Fatigue / Surface-Transition state).
 
-Verified OOS (2023-2026):
-  - WTA Tour R1_v7_Lean: +4.15% ROI (>=5pp) vs Pinnacle Close (n=6,428), +2.98% vs Betfair Close
-  - 2D GH Set Betting (sex-specific base SPW 0.635 ATP / 0.560 WTA):
-      WTA beats Betfair Close LL outright (-0.0047 4W, -0.0033 SS, n=197);
-      Challengers beat Betfair Close LL outright (-0.0044, n=55); +16.9% Open ROI
-  - ATP Tour Opening: Clear Favs >=65% beat Betfair Open LL (-0.0042, a*=0.70)
+Verified strictly OOS (2020-2026 Pinnacle Closing, n=23,584):
+  - R1_L2_Offset_Lean: ALL 0.58838 (ATP 0.58844, WTA 0.58830; >=5pp ROI +2.21% / +191.6u)
+  - WTA 2023-2026 (n=6,434): >=3pp +3.43%, >=5pp +5.57% vs Pinnacle Close
+  - 2D GH Set Betting (tour x surface / CPI SPW):
+      WTA beats Betfair Close LL outright (-0.0139 4W, -0.0075 SS on 2026 matched);
+      ATP beats Betfair Close Straight-Sets LL (-0.0087); Challengers beat BF Close (-0.0044)
 """
 from __future__ import annotations
 
+import json
 import math
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
 import time
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -32,14 +35,16 @@ import bridge_tennismylife as bridge
 import derivative_markets_gh as dmg
 import hierarchical_model as hm
 import ridge_tennis_ratings as rtr
+import tennis_physics_gh as gh
 from simulate_tournament import DD
 
 BLOG_DIR = DD / "blog"
+SCRATCH_DIR = DD / "tune_scratch"
 OUT_PATH = BLOG_DIR / "v7_ratings.parquet"
 CPI_OUT_PATH = BLOG_DIR / "v7_tourney_cpi.parquet"
+BUNDLE_DIR = BLOG_DIR / "v7_r1_lean_models"
+
 BASE_SPW_BY_TOUR = {"atp": 0.635, "wta": 0.560}
-# Empirical tour x surface serve-point-win baselines (2015-2025 Sackmann archive)
-# Replaces flat 0.635/0.560 in 2D GH Set Betting & Total Games (+57% ATP / +40% WTA SPW R^2 with CPI!)
 BASE_SPW_BY_TOUR_SURFACE = {
     ("atp", "clay"): 0.618,
     ("atp", "hard"): 0.642,
@@ -48,13 +53,14 @@ BASE_SPW_BY_TOUR_SURFACE = {
     ("wta", "hard"): 0.568,
     ("wta", "grass"): 0.594,
 }
-# Strictly-expanding OOS logit scale & two-horizon fast-form weights (2020-2026 Pinnacle, n=23,584):
-# Fixes 2x ridge target compression (y_bt = 0.45*win + 0.55*game_share) and activates ridge_bt_fast_delta:
-#   ATP (n=12,268): LL 0.63539 -> 0.61321 (dLL=-0.02219), ECE 0.0667 -> 0.0114
-#   WTA (n=11,316): LL 0.63228 -> 0.60777 (dLL=-0.02451), ECE 0.0771 -> 0.0077
+# Fallback calibrated v7.1 Ridge BT weights (used only if frozen R1_L2_Offset_Lean bundle or rich state is absent)
 LOGIT_SCALE_BY_TOUR = {"atp": 1.90, "wta": 2.03}
 FAST_DELTA_WEIGHT_BY_TOUR = {"atp": 2.87, "wta": 2.61}
 SURF_COL = {"hard": "ridge_bt_hard", "clay": "ridge_bt_clay", "grass": "ridge_bt_grass"}
+SURF_IDX = {"hard": 0, "clay": 1, "grass": 2}
+
+_BUNDLE_CACHE: dict[str, Any] | None = None
+_BUNDLE_CHECKED = False
 
 
 def _sigmoid(x: float) -> float:
@@ -64,6 +70,45 @@ def _sigmoid(x: float) -> float:
 def _logit(p: float) -> float:
     pc = max(1e-6, min(1.0 - 1e-6, float(p)))
     return math.log(pc / (1.0 - pc))
+
+
+def _f(v: Any, default: float = 0.0) -> float:
+    if v is None:
+        return default
+    try:
+        x = float(v)
+        return x if math.isfinite(x) else default
+    except Exception:
+        return default
+
+
+def _load_r1_lean_bundle() -> dict[str, Any] | None:
+    """Lazy-load frozen v7.2 R1_L2_Offset_Lean boosters + meta.json once per process."""
+    global _BUNDLE_CACHE, _BUNDLE_CHECKED
+    if _BUNDLE_CHECKED:
+        return _BUNDLE_CACHE
+    _BUNDLE_CHECKED = True
+    meta_path = BUNDLE_DIR / "meta.json"
+    if not meta_path.exists():
+        return None
+    try:
+        import xgboost as xgb
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        arms: dict[str, list[Any]] = {}
+        for arm_name, fnames in (meta.get("models") or {}).items():
+            mods = []
+            for fn in fnames:
+                p = BUNDLE_DIR / fn
+                if not p.exists():
+                    return None
+                bst = xgb.Booster()
+                bst.load_model(str(p))
+                mods.append(bst)
+            arms[arm_name] = mods
+        _BUNDLE_CACHE = {"meta": meta, "arms": arms, "xgb": xgb}
+        return _BUNDLE_CACHE
+    except Exception:
+        return None
 
 
 def adjust_tennis_market_overlay(
@@ -85,11 +130,223 @@ def adjust_tennis_market_overlay(
     Guaranteed antisymmetric: swapping players (`1 - p_mkt` and negating diffs)
     returns `1 - p_adj` to machine precision.
     """
-    ad = max(-12.0, min(12.0, float(age_diff) if age_diff is not None and math.isfinite(float(age_diff)) else 0.0))
-    qd = max(-1.0, min(1.0, float(qual_diff) if qual_diff is not None and math.isfinite(float(qual_diff)) else 0.0))
-    ld = max(-1.0, min(1.0, float(ll_diff) if ll_diff is not None and math.isfinite(float(ll_diff)) else 0.0))
+    ad = max(-12.0, min(12.0, _f(age_diff, 0.0)))
+    qd = max(-1.0, min(1.0, _f(qual_diff, 0.0)))
+    ld = max(-1.0, min(1.0, _f(ll_diff, 0.0)))
     shift = max(-0.25, min(0.25, age_beta_per_yr * ad + qual_beta * qd + ll_beta * ld))
     return max(1e-4, min(1.0 - 1e-4, _sigmoid(_logit(p_mkt) + shift)))
+
+
+def _score_r1_l2_lean(
+    r1: dict[str, Any],
+    r2: dict[str, Any],
+    tour: str,
+    surface: str,
+    best_of: int,
+    match_date: str | pd.Timestamp | None,
+    round_label: str,
+    tourney_level: str,
+    h2h_diff: float,
+    tmin_diff: float,
+    bundle: dict[str, Any],
+) -> float:
+    """Exact antisymmetric R1_L2_Offset_Lean inference (v6_gh + v6_offset + m3_fatigue + L2 head)."""
+    meta = bundle["meta"]
+    arms = bundle["arms"]
+    xgb = bundle["xgb"]
+    t_key = str(tour or "wta").lower()
+    s_key = str(surface or "Hard").lower()
+    if s_key not in ("hard", "clay", "grass"):
+        s_key = "hard"
+    surf_cap = {"hard": "Hard", "clay": "Clay", "grass": "Grass"}[s_key]
+    scol = SURF_COL[s_key]
+
+    asof1 = pd.to_datetime(r1.get("ratings_as_of"), errors="coerce")
+    asof2 = pd.to_datetime(r2.get("ratings_as_of"), errors="coerce")
+    m_ts = pd.to_datetime(match_date, errors="coerce") if match_date is not None else max(
+        [x for x in (asof1, asof2) if pd.notna(x)], default=pd.Timestamp.utcnow().tz_localize(None)
+    )
+    if pd.notna(m_ts) and getattr(m_ts, "tzinfo", None) is not None:
+        m_ts = m_ts.tz_localize(None)
+    dt1 = max(0.0, float((m_ts - asof1).days)) if pd.notna(asof1) and pd.notna(m_ts) else 0.0
+    dt2 = max(0.0, float((m_ts - asof2).days)) if pd.notna(asof2) and pd.notna(m_ts) else 0.0
+
+    # 1. Elo + Set/Game Elo + Layoff + Load
+    elo1, elo2 = _f(r1.get("elo_overall"), 1500.0), _f(r2.get("elo_overall"), 1500.0)
+    elos1, elos2 = _f(r1.get(f"elo_{s_key}"), elo1), _f(r2.get(f"elo_{s_key}"), elo2)
+    set1, set2 = _f(r1.get("set_elo"), 1500.0), _f(r2.get("set_elo"), 1500.0)
+    gam1, gam2 = _f(r1.get("game_elo"), 1500.0), _f(r2.get("game_elo"), 1500.0)
+    elo_p = 1.0 / (1.0 + 10.0 ** ((elo2 - elo1) / 400.0))
+    set_p = 1.0 / (1.0 + 10.0 ** ((set2 - set1) / 400.0))
+    gam_p = 1.0 / (1.0 + 10.0 ** ((gam2 - gam1) / 400.0))
+
+    lm1 = pd.to_datetime(r1.get("last_match_date"), errors="coerce")
+    lm2 = pd.to_datetime(r2.get("last_match_date"), errors="coerce")
+    w1 = max(0.0, float((m_ts - lm1).days) / 7.0) if pd.notna(lm1) and pd.notna(m_ts) else 2.0
+    w2 = max(0.0, float((m_ts - lm2).days) / 7.0) if pd.notna(lm2) and pd.notna(m_ts) else 2.0
+    load1 = _f(r1.get("recent_load_tau21"), 0.0) * math.exp(-dt1 / 21.0)
+    load2 = _f(r2.get("recent_load_tau21"), 0.0) * math.exp(-dt2 / 21.0)
+
+    n_prior_diff = _f(r1.get("n_prior"), 0.0) - _f(r2.get("n_prior"), 0.0)
+    age1 = _f(r1.get("player_age"), float("nan"))
+    age2 = _f(r2.get("player_age"), float("nan"))
+    age_diff = (age1 + dt1 / 365.25) - (age2 + dt2 / 365.25) if (math.isfinite(age1) and math.isfinite(age2)) else float("nan")
+
+    # 2. Ridge BT + Fast Delta + Surface Variance
+    rbt1, rbt2 = _f(r1.get("ridge_bt_overall"), 0.0), _f(r2.get("ridge_bt_overall"), 0.0)
+    rbts1, rbts2 = _f(r1.get(scol), 0.0), _f(r2.get(scol), 0.0)
+    rbt_tot1, rbt_tot2 = rbt1 + rbts1, rbt2 + rbts2
+    rbtf1, rbtf2 = _f(r1.get("ridge_bt_fast_delta"), 0.0), _f(r2.get("ridge_bt_fast_delta"), 0.0)
+    rbtv1 = max(0.0, _f(r1.get("ridge_bt_var"), 0.04)) + max(0.0, _f(r1.get(f"ridge_bt_surf_var_{s_key}"), 0.02))
+    rbtv2 = max(0.0, _f(r2.get("ridge_bt_var"), 0.04)) + max(0.0, _f(r2.get(f"ridge_bt_surf_var_{s_key}"), 0.02))
+    ridge_bt_tot_diff = rbt_tot1 - rbt_tot2
+    ridge_btv_sum = rbtv1 + rbtv2
+    ridge_bt_tempered = ridge_bt_tot_diff / math.sqrt(1.0 + 1.5 * max(0.0, ridge_btv_sum))
+
+    # 3. Ridge Serve/Return 2D GH (exact match to ridge_tennis_ratings.py)
+    beta_s = _f(r1.get(f"rsr_beta_{s_key}"), _f(r2.get(f"rsr_beta_{s_key}"), _logit(BASE_SPW_BY_TOUR_SURFACE.get((t_key, s_key), 0.60))))
+    rsr_d1_m = beta_s + _f(r1.get("rsr_a"), 0.0) + _f(r1.get(f"rsr_as_{s_key}"), 0.0) + _f(r2.get("rsr_b"), 0.0) + _f(r2.get(f"rsr_bs_{s_key}"), 0.0)
+    rsr_d2_m = beta_s + _f(r2.get("rsr_a"), 0.0) + _f(r2.get(f"rsr_as_{s_key}"), 0.0) + _f(r1.get("rsr_b"), 0.0) + _f(r1.get(f"rsr_bs_{s_key}"), 0.0)
+    rsr_d1_v = max(1e-4, _f(r1.get("rsr_av"), 0.02) + _f(r1.get(f"rsr_asv_{s_key}"), 0.01) + _f(r2.get("rsr_bv"), 0.02) + _f(r2.get(f"rsr_bsv_{s_key}"), 0.01))
+    rsr_d2_v = max(1e-4, _f(r2.get("rsr_av"), 0.02) + _f(r2.get(f"rsr_asv_{s_key}"), 0.01) + _f(r1.get("rsr_bv"), 0.02) + _f(r1.get(f"rsr_bsv_{s_key}"), 0.01))
+    is_slam_10tb = np.array([tourney_level == "G", tourney_level == "G"], dtype=bool)
+    bo_2 = np.array([int(best_of), int(best_of)])
+
+    def _sym_gh_logit(m1: float, v1: float, m2: float, v2: float, sf: float, rf: float, es: float = 1.0, nq: int = 5) -> float:
+        pv = gh.p_match_gh_vec(
+            np.array([m1, m2]), np.array([v1, v2]),
+            np.array([m2, m1]), np.array([v2, v1]),
+            bo_2, sigma_form=sf, rho_form=rf, epistemic_scale=es, n_quad=nq, deciding_tb_10=is_slam_10tb,
+        )
+        return 0.5 * (_logit(float(pv[0])) - _logit(float(pv[1])))
+
+    ridge_sr_logit_gh = _sym_gh_logit(rsr_d1_m, rsr_d1_v, rsr_d2_m, rsr_d2_v, sf=0.14, rf=0.85)
+
+    # 4. Hierarchical Point-Model Serve/Return 2D GH (fallback to rsr posterior if hier cols absent)
+    hd1_m = _f(r1.get("hier_srv_mu"), float("nan"))
+    hd2_m = _f(r2.get("hier_srv_mu"), float("nan"))
+    hr1_m = _f(r1.get("hier_ret_mu"), 0.0)
+    hr2_m = _f(r2.get("hier_ret_mu"), 0.0)
+    if math.isfinite(hd1_m) and math.isfinite(hd2_m):
+        d1_m = hd1_m + hr2_m
+        d2_m = hd2_m + hr1_m
+        d1_v = max(1e-4, _f(r1.get("hier_srv_var"), 0.02) + _f(r2.get("hier_ret_var"), 0.02))
+        d2_v = max(1e-4, _f(r2.get("hier_srv_var"), 0.02) + _f(r1.get("hier_ret_var"), 0.02))
+    else:
+        d1_m, d2_m, d1_v, d2_v = rsr_d1_m, rsr_d2_m, rsr_d1_v, rsr_d2_v
+
+    hier_logit_gh = _sym_gh_logit(d1_m, d1_v, d2_m, d2_v, sf=0.22, rf=0.85)
+    hier_gh_logit = _sym_gh_logit(d1_m, d1_v, d2_m, d2_v, sf=0.14, rf=0.85)
+    hier_pt_logit = _sym_gh_logit(d1_m, 0.0, d2_m, 0.0, sf=0.0, rf=0.0, es=0.0, nq=1)
+    hier_gh_diff_vs_point = hier_gh_logit - hier_pt_logit
+
+    # 5. Playstyle, Rank Points & Decayed Fatigue / Surface Transition
+    sf1, sf2 = _f(r1.get("serve_form"), float("nan")), _f(r2.get("serve_form"), float("nan"))
+    rf1, rf2 = _f(r1.get("return_form"), float("nan")), _f(r2.get("return_form"), float("nan"))
+    serve_form_diff = (sf1 - sf2) if (math.isfinite(sf1) and math.isfinite(sf2)) else float("nan")
+    return_form_diff = (rf1 - rf2) if (math.isfinite(rf1) and math.isfinite(rf2)) else float("nan")
+
+    min3_1 = _f(r1.get("min_3d_asof"), 0.0) * math.exp(-dt1 / 3.0)
+    min3_2 = _f(r2.get("min_3d_asof"), 0.0) * math.exp(-dt2 / 3.0)
+    min14_1 = _f(r1.get("min_14d_asof"), 0.0) * math.exp(-dt1 / 14.0)
+    min14_2 = _f(r2.get("min_14d_asof"), 0.0) * math.exp(-dt2 / 14.0)
+    min_3d_diff = min3_1 - min3_2
+    min_14d_diff = min14_1 - min14_2
+    log_min_3d_diff = math.log1p(max(0.0, min3_1)) - math.log1p(max(0.0, min3_2))
+    s30_1 = _f(r1.get(f"surf30_{s_key}"), 0.0) if dt1 <= 35.0 else 0.0
+    s30_2 = _f(r2.get(f"surf30_{s_key}"), 0.0) if dt2 <= 35.0 else 0.0
+    surf30_diff = s30_1 - s30_2
+    first_surf_diff = float(s30_1 == 0.0) - float(s30_2 == 0.0)
+
+    rp1, rp2 = _f(r1.get("rank_points"), 0.0), _f(r2.get("rank_points"), 0.0)
+    log_rank_pts_diff = (math.log1p(rp1) - math.log1p(rp2)) if (rp1 > 0.0 and rp2 > 0.0) else 0.0
+
+    elo_logit_pwinner = _logit(elo_p)
+    feat_row = {
+        "elo_overall_diff": elo1 - elo2,
+        "elo_surface_diff": elos1 - elos2,
+        "elo_logit_pwinner": elo_logit_pwinner,
+        "hier_dmean_diff": d1_m - d2_m,
+        "hier_dvar_diff": d1_v - d2_v,
+        "hier_dvar_sum": d1_v + d2_v,
+        "weeks_since_last_diff": w1 - w2,
+        "n_prior_diff": n_prior_diff,
+        "h2h_diff": _f(h2h_diff, 0.0),
+        "best_of": float(best_of),
+        "age_diff": age_diff,
+        "fatigue_diff": min_14d_diff,
+        "serve_form_diff_targeted": serve_form_diff,
+        "return_form_diff_targeted": return_form_diff,
+        "recent_load_diff": load1 - load2,
+        "set_elo_diff": set1 - set2,
+        "set_elo_logit_pwinner": _logit(set_p),
+        "game_elo_diff": gam1 - gam2,
+        "game_elo_logit_pwinner": _logit(gam_p),
+        "hier_logit_gh": hier_logit_gh,
+        "hier_gh_logit": hier_gh_logit,
+        "hier_gh_diff_vs_point": hier_gh_diff_vs_point,
+        "ridge_bt_diff": rbt1 - rbt2,
+        "ridge_bts_diff": rbts1 - rbts2,
+        "ridge_bt_tot_diff": ridge_bt_tot_diff,
+        "ridge_btf_diff": rbtf1 - rbtf2,
+        "ridge_btv_sum": ridge_btv_sum,
+        "ridge_btv_diff": rbtv1 - rbtv2,
+        "ridge_bt_tempered": ridge_bt_tempered,
+        "ridge_sr_logit_gh": ridge_sr_logit_gh,
+        "ridge_sr_gh_logit": ridge_sr_logit_gh,
+        "ridge_sr_dmean_diff": rsr_d1_m - rsr_d2_m,
+        "ridge_dmean_diff": rsr_d1_m - rsr_d2_m,
+        "ridge_sr_dvar_sum": rsr_d1_v + rsr_d2_v,
+        "ridge_dvar_sum": rsr_d1_v + rsr_d2_v,
+        "ridge_vs_elo_disagree": ridge_sr_logit_gh - elo_logit_pwinner,
+        "min_3d_diff": min_3d_diff,
+        "min_14d_diff": min_14d_diff,
+        "tmin_diff": _f(tmin_diff, 0.0),
+        "log_min_3d_diff": log_min_3d_diff,
+        "surf30_diff": surf30_diff,
+        "first_surf_diff": first_surf_diff,
+        "log_rank_pts_diff": log_rank_pts_diff,
+        "surface": surf_cap,
+        "round": round_label,
+        "tourney_level": tourney_level,
+        "tour": t_key,
+    }
+
+    cat_cols = meta["cat_cols"]
+    cat_levels = meta["cat_levels"]
+    unsigned = set(meta["unsigned"])
+
+    def _run_arm(arm_name: str, num_cols: list[str], bm_val: float | None = None) -> float:
+        fwd = {c: [feat_row[c]] for c in num_cols}
+        rev = {c: [feat_row[c] if c in unsigned else (-feat_row[c] if isinstance(feat_row[c], (int, float)) and math.isfinite(feat_row[c]) else feat_row[c])] for c in num_cols}
+        X_f = pd.DataFrame(fwd)
+        X_r = pd.DataFrame(rev)
+        for cc in cat_cols:
+            val = str(feat_row[cc])
+            if val not in cat_levels[cc]:
+                val = cat_levels[cc][0]
+            X_f[cc] = pd.Categorical([val], categories=cat_levels[cc])
+            X_r[cc] = pd.Categorical([val], categories=cat_levels[cc])
+        if bm_val is not None:
+            dfwd = xgb.DMatrix(X_f, base_margin=np.array([bm_val]), enable_categorical=True)
+            drev = xgb.DMatrix(X_r, base_margin=np.array([-bm_val]), enable_categorical=True)
+        else:
+            dfwd = xgb.DMatrix(X_f, enable_categorical=True)
+            drev = xgb.DMatrix(X_r, enable_categorical=True)
+        lgs = [0.5 * (float(m.predict(dfwd, output_margin=True)[0]) - float(m.predict(drev, output_margin=True)[0])) for m in arms[arm_name]]
+        return float(np.mean(lgs))
+
+    L_gh = _run_arm("v6_gh", meta["v6_gh_num"])
+    bm = max(-5.0, min(5.0, 0.5 * ridge_sr_logit_gh + 0.5 * hier_logit_gh))
+    L_off = _run_arm("v6_offset", meta["v6_off_num"], bm_val=bm)
+    L_v6 = 0.45 * L_gh + 0.55 * L_off
+    L_m3 = _run_arm("m3_fatigue", meta["m3_num"])
+
+    w_std = meta["w_std"]
+    sd = meta["sd"]
+    aux_vals = [_f(feat_row[c], 0.0) for c in meta["aux_lean"]]
+    eta = w_std[0] * L_v6 + w_std[1] * L_m3 + sum(w_std[2 + k] * (aux_vals[k] / sd[k]) for k in range(len(aux_vals)))
+    return max(1e-4, min(1.0 - 1e-4, _sigmoid(eta)))
 
 
 def price_v7_matchup(
@@ -101,33 +358,49 @@ def price_v7_matchup(
     sigma_form: float = 0.22,
     rho_form: float = 0.85,
     tourney_cpi_spw: float | None = None,
-) -> dict[str, float]:
-    """Price exact antisymmetric v7 match win prob + 2D GH 4-way Set Betting.
+    match_date: str | pd.Timestamp | None = None,
+    round_label: str = "R32",
+    tourney_level: str = "A",
+    h2h_diff: float = 0.0,
+    tmin_diff: float = 0.0,
+) -> dict[str, float | str]:
+    """Price exact antisymmetric v7.2 R1_L2_Offset_Lean match win prob + 2D GH Set Betting.
 
-    Uses OOS-calibrated tour logit scaling (`LOGIT_SCALE_BY_TOUR`) + two-horizon
-    fast-form differential (`FAST_DELTA_WEIGHT_BY_TOUR`) with epistemic-variance
-    probit attenuation (`1 / sqrt(1 + (pi/8) * var_sum)`), then seeds
-    `price_set_betting_from_match_prob()` with tournament-CPI or surface-specific
-    serve point win rate (`BASE_SPW_BY_TOUR_SURFACE`).
+    Uses frozen `R1_L2_Offset_Lean` booster bundle when available alongside rich player state
+    in `v7_ratings.parquet` (0.58838 OOS Pinnacle Closing LL); falls back seamlessly to
+    OOS-calibrated Ridge BT + fast-form differential if the bundle or Elo/Hier fields are absent.
     """
     t_key = str(tour or "wta").lower()
     s_key = str(surface or "Hard").lower()
     scol = SURF_COL.get(s_key, "ridge_bt_hard")
 
-    theta1 = float(r1.get("ridge_bt_overall", 0.0)) + float(r1.get(scol, 0.0))
-    theta2 = float(r2.get("ridge_bt_overall", 0.0)) + float(r2.get(scol, 0.0))
-    fast1 = float(r1.get("ridge_bt_fast_delta", 0.0) or 0.0)
-    fast2 = float(r2.get("ridge_bt_fast_delta", 0.0) or 0.0)
-    var1 = max(0.0, float(r1.get("ridge_bt_var", 0.04)))
-    var2 = max(0.0, float(r2.get("ridge_bt_var", 0.04)))
+    var1 = max(0.0, _f(r1.get("ridge_bt_var"), 0.04))
+    var2 = max(0.0, _f(r2.get("ridge_bt_var"), 0.04))
 
-    # OOS-calibrated tour scale + two-horizon fast-form delta with probit-logistic epistemic attenuation
-    b_tot = LOGIT_SCALE_BY_TOUR.get(t_key, 1.96)
-    b_fast = FAST_DELTA_WEIGHT_BY_TOUR.get(t_key, 2.74)
-    atten = 1.0 / math.sqrt(1.0 + (math.pi / 8.0) * (var1 + var2))
-    eta = (b_tot * (theta1 - theta2) + b_fast * (fast1 - fast2)) * atten
-    p_win_1 = _sigmoid(eta)
-    p_win_1 = max(1e-4, min(1.0 - 1e-4, p_win_1))
+    bundle = _load_r1_lean_bundle()
+    has_rich = (
+        bundle is not None
+        and r1.get("elo_overall") is not None and math.isfinite(_f(r1.get("elo_overall"), float("nan")))
+        and r2.get("elo_overall") is not None and math.isfinite(_f(r2.get("elo_overall"), float("nan")))
+    )
+    if has_rich:
+        p_win_1 = _score_r1_l2_lean(
+            r1, r2, tour=t_key, surface=s_key, best_of=int(best_of),
+            match_date=match_date, round_label=round_label, tourney_level=tourney_level,
+            h2h_diff=h2h_diff, tmin_diff=tmin_diff, bundle=bundle,
+        )
+        engine = "r1_l2_lean"
+    else:
+        theta1 = _f(r1.get("ridge_bt_overall"), 0.0) + _f(r1.get(scol), 0.0)
+        theta2 = _f(r2.get("ridge_bt_overall"), 0.0) + _f(r2.get(scol), 0.0)
+        fast1 = _f(r1.get("ridge_bt_fast_delta"), 0.0)
+        fast2 = _f(r2.get("ridge_bt_fast_delta"), 0.0)
+        b_tot = LOGIT_SCALE_BY_TOUR.get(t_key, 1.96)
+        b_fast = FAST_DELTA_WEIGHT_BY_TOUR.get(t_key, 2.74)
+        atten = 1.0 / math.sqrt(1.0 + (math.pi / 8.0) * (var1 + var2))
+        eta = (b_tot * (theta1 - theta2) + b_fast * (fast1 - fast2)) * atten
+        p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid(eta)))
+        engine = "ridge_bt_v71"
 
     if tourney_cpi_spw is not None and math.isfinite(float(tourney_cpi_spw)):
         base_spw = max(0.48, min(0.72, float(tourney_cpi_spw)))
@@ -141,7 +414,8 @@ def price_v7_matchup(
         sigma_form=sigma_form,
         rho_form=rho_form,
     )
-    out: dict[str, float] = {
+    out: dict[str, float | str] = {
+        "engine": engine,
         "p_win_1": float(p_win_1),
         "p_win_2": float(1.0 - p_win_1),
         "exp_total_games": float(sb["exp_total_games"].iloc[0]),
@@ -159,7 +433,7 @@ def price_v7_matchup(
     else:
         for k in ("p_3_0", "p_3_1", "p_3_2", "p_2_3", "p_1_3", "p_0_3"):
             out[k] = float(sb[k].iloc[0])
-        out["p_straight_sets"] = out["p_3_0"] + out["p_0_3"]
+        out["p_straight_sets"] = float(out["p_3_0"]) + float(out["p_0_3"])
     return out
 
 
@@ -174,7 +448,6 @@ def _load_player_bio_maps() -> tuple[dict[str, str], dict[str, tuple[float, pd.T
         t_dir = raw_dir / tour
         search_dir = t_dir if t_dir.exists() else raw_dir
         files = sorted(search_dir.glob(f"{tour}_matches_*202*.csv")) + sorted(search_dir.glob(f"{tour}_matches_202*.csv"))
-        # Deduplicate while preserving order
         files = list(dict.fromkeys(files))
         for fp in files:
             try:
@@ -209,15 +482,132 @@ def _load_player_bio_maps() -> tuple[dict[str, str], dict[str, tuple[float, pd.T
     return hand_map, age_ref
 
 
+def _load_rich_player_states(as_of_by_tour: dict[str, pd.Timestamp]) -> dict[str, dict[str, Any]]:
+    """Extract latest per-player Elo, Set/Game Elo, Hier posterior, Playstyle & Creative states from local caches."""
+    states: dict[str, dict[str, Any]] = {}
+
+    def _st(uid: str) -> dict[str, Any]:
+        return states.setdefault(uid, {})
+
+    # 1. Elo overall + surface + n_prior + last_match_date + recent_load_tau21
+    elo_p = SCRATCH_DIR / "elo_raw_ratings_full.parquet"
+    if elo_p.exists():
+        ed = pd.read_parquet(
+            elo_p,
+            columns=["date", "tour", "surface", "winner_uid", "loser_uid", "ro_winner", "ro_loser", "rs_winner", "rs_loser", "n_all_winner", "n_all_loser"],
+        )
+        ed["date"] = pd.to_datetime(ed["date"], errors="coerce")
+        ed = ed[ed["date"] >= pd.Timestamp("2022-01-01")].sort_values("date")
+        for role, u_c, ro_c, rs_c, n_c in (
+            ("w", "winner_uid", "ro_winner", "rs_winner", "n_all_winner"),
+            ("l", "loser_uid", "ro_loser", "rs_loser", "n_all_loser"),
+        ):
+            sub = ed[[ "date", "tour", "surface", u_c, ro_c, rs_c, n_c ]].rename(
+                columns={u_c: "uid", ro_c: "ro", rs_c: "rs", n_c: "n_all"}
+            )
+            # Latest overall Elo + n_prior + last_match_date
+            last_all = sub.drop_duplicates("uid", keep="last")
+            for uid, dt, ro, na in zip(last_all["uid"], last_all["date"], last_all["ro"], last_all["n_all"]):
+                s = _st(uid)
+                prev_dt = s.get("_last_dt")
+                if prev_dt is None or dt >= prev_dt:
+                    s["_last_dt"] = dt
+                    s["last_match_date"] = dt.strftime("%Y-%m-%d")
+                    s["elo_overall"] = round(float(ro), 2)
+                    s["n_prior"] = int(na) + 1
+            # Latest per-surface Elo
+            for surf_l in ("hard", "clay", "grass"):
+                ssub = sub[sub["surface"].astype(str).str.lower() == surf_l].drop_duplicates("uid", keep="last")
+                for uid, dt, rs in zip(ssub["uid"], ssub["date"], ssub["rs"]):
+                    s = _st(uid)
+                    pk = f"_dt_{surf_l}"
+                    if s.get(pk) is None or dt >= s[pk]:
+                        s[pk] = dt
+                        s[f"elo_{surf_l}"] = round(float(rs), 2)
+            # Decayed recent load (tau=21d) & surf30 (35d) at tour as_of_ts
+            for tour_k, asof_ts in as_of_by_tour.items():
+                tsub = sub[(sub["tour"].astype(str).str.lower() == tour_k) & (sub["date"] >= asof_ts - pd.Timedelta(days=120))]
+                if tsub.empty:
+                    continue
+                days_ago = np.maximum(0.0, (asof_ts - tsub["date"]).dt.days.values.astype(float))
+                loads = np.exp(-days_ago / 21.0)
+                for uid, ld in zip(tsub["uid"], loads):
+                    s = _st(uid)
+                    s["recent_load_tau21"] = s.get("recent_load_tau21", 0.0) + float(ld)
+                s35 = tsub[days_ago <= 35.0]
+                for uid, sf in zip(s35["uid"], s35["surface"].astype(str).str.lower()):
+                    if sf in ("hard", "clay", "grass"):
+                        s = _st(uid)
+                        s[f"surf30_{sf}"] = s.get(f"surf30_{sf}", 0) + 1
+
+    # 2. Set & Game Elo
+    for fn, col_w, col_l, out_k in (
+        ("set_elo_raw_ratings_full.parquet", "set_elo_winner", "set_elo_loser", "set_elo"),
+        ("game_elo_raw_ratings_full.parquet", "game_elo_winner", "game_elo_loser", "game_elo"),
+    ):
+        p = SCRATCH_DIR / fn
+        if p.exists():
+            d = pd.read_parquet(p, columns=["date", "winner_uid", "loser_uid", col_w, col_l])
+            d["date"] = pd.to_datetime(d["date"], errors="coerce")
+            d = d[d["date"] >= pd.Timestamp("2023-01-01")].sort_values("date")
+            both = pd.concat([
+                d[["date", "winner_uid", col_w]].rename(columns={"winner_uid": "uid", col_w: "val"}),
+                d[["date", "loser_uid", col_l]].rename(columns={"loser_uid": "uid", col_l: "val"}),
+            ], ignore_index=True).sort_values("date").drop_duplicates("uid", keep="last")
+            for uid, val in zip(both["uid"], both["val"]):
+                if pd.notna(val):
+                    _st(uid)[out_k] = round(float(val), 2)
+
+    # 3. Creative state (rank_points, min_3d, min_14d, serve/return rolling form)
+    cp = SCRATCH_DIR / "creative_tennis_features_2010_2026.parquet"
+    if cp.exists():
+        cd = pd.read_parquet(
+            cp,
+            columns=["date", "winner_uid", "loser_uid", "winner_rank_points", "loser_rank_points", "min_3d_w", "min_3d_l", "min_14d_w", "min_14d_l", "s1_w", "s1_l", "s2_w", "s2_l"],
+        )
+        cd["date"] = pd.to_datetime(cd["date"], errors="coerce")
+        cd = cd[cd["date"] >= pd.Timestamp("2024-01-01")].sort_values("date")
+        both = pd.concat([
+            cd[["date", "winner_uid", "winner_rank_points", "min_3d_w", "min_14d_w", "s1_w", "s2_w"]].rename(
+                columns={"winner_uid": "uid", "winner_rank_points": "rp", "min_3d_w": "m3", "min_14d_w": "m14", "s1_w": "s1", "s2_w": "s2"}
+            ),
+            cd[["date", "loser_uid", "loser_rank_points", "min_3d_l", "min_14d_l", "s1_l", "s2_l"]].rename(
+                columns={"loser_uid": "uid", "loser_rank_points": "rp", "min_3d_l": "m3", "min_14d_l": "m14", "s1_l": "s1", "s2_l": "s2"}
+            ),
+        ], ignore_index=True).sort_values("date").drop_duplicates("uid", keep="last")
+        for uid, rp, m3, m14, s1, s2 in zip(both["uid"], both["rp"], both["m3"], both["m14"], both["s1"], both["s2"]):
+            s = _st(uid)
+            if pd.notna(rp) and float(rp) > 0:
+                s["rank_points"] = float(rp)
+            if pd.notna(m3):
+                s["min_3d_asof"] = round(float(m3), 2)
+            if pd.notna(m14):
+                s["min_14d_asof"] = round(float(m14), 2)
+            if pd.notna(s1) and pd.notna(s2):
+                s["serve_form"] = round(0.6 * float(s1) + 0.4 * float(s2), 4)
+
+    # Clean internal temp keys
+    for s in states.values():
+        for k in [k for k in list(s.keys()) if k.startswith("_")]:
+            del s[k]
+    return states
+
+
 def build_v7_ratings_table(bridged_df: pd.DataFrame) -> pd.DataFrame:
-    """Fit latest-date Two-Horizon Ridge BT + Surface Offsets for ATP & WTA."""
+    """Fit latest-date Two-Horizon Ridge BT + Ridge Serve/Return + Rich R1_L2_Offset_Lean Player State."""
     updated_at = datetime.now(timezone.utc).isoformat()
     hand_map, age_ref = _load_player_bio_maps()
-    # Latest name per player uid
     nm_w = bridged_df[["date", "winner_uid", "winner_name"]].rename(columns={"winner_uid": "uid", "winner_name": "name"})
     nm_l = bridged_df[["date", "loser_uid", "loser_name"]].rename(columns={"loser_uid": "uid", "loser_name": "name"})
     nm_all = pd.concat([nm_w, nm_l], ignore_index=True).sort_values("date")
     uid2name = nm_all.drop_duplicates("uid", keep="last").set_index("uid")["name"].to_dict()
+
+    as_of_by_tour: dict[str, pd.Timestamp] = {}
+    for tour in ("atp", "wta"):
+        sub_t = bridged_df[bridged_df["tour"] == tour]
+        if not sub_t.empty:
+            as_of_by_tour[tour] = pd.Timestamp(sub_t["date"].max())
+    rich_states = _load_rich_player_states(as_of_by_tour)
 
     rows = []
     for tour in ("atp", "wta"):
@@ -231,8 +621,10 @@ def build_v7_ratings_table(bridged_df: pd.DataFrame) -> pd.DataFrame:
         snap = rtr.fit_ridge_bt_snapshot(prep, as_of_days=as_of_days)
         if not snap:
             continue
+        sr_snap = rtr.fit_ridge_serve_return_snapshot(prep, as_of_days=as_of_days) or {}
+        sr_p2i = sr_snap.get("p2i") or {}
+        sr_beta = sr_snap.get("beta_s")
 
-        # Keep players active in the last 18 months (covers Tour + Challengers + injury comebacks)
         cut_dt = as_of_ts - pd.Timedelta(days=545)
         rec = sub[sub["date"] >= cut_dt]
         active = set(rec["winner_uid"]) | set(rec["loser_uid"])
@@ -241,6 +633,7 @@ def build_v7_ratings_table(bridged_df: pd.DataFrame) -> pd.DataFrame:
         ov_v = snap["overall_var"]
         fd = snap["fast_delta"]
         sv = snap["surf"]
+        sv_v = snap["surf_var"]
         em = snap["eff_matches"]
         base_spw = BASE_SPW_BY_TOUR[tour]
 
@@ -249,7 +642,9 @@ def build_v7_ratings_table(bridged_df: pd.DataFrame) -> pd.DataFrame:
                 continue
             ar = age_ref.get(uid)
             p_age = round(ar[0] + max(0.0, (as_of_ts - ar[1]).days / 365.25), 2) if ar is not None else None
-            rows.append({
+            rs = rich_states.get(uid) or {}
+            si = sr_p2i.get(uid)
+            rec_out: dict[str, Any] = {
                 "player_id": uid,
                 "player_name": uid2name.get(uid, uid),
                 "tour": tour,
@@ -261,23 +656,61 @@ def build_v7_ratings_table(bridged_df: pd.DataFrame) -> pd.DataFrame:
                 "ridge_bt_grass": round(float(sv[2, idx]), 4),
                 "ridge_bt_fast_delta": round(float(fd[idx]), 4),
                 "ridge_bt_var": round(float(ov_v[idx]), 5),
+                "ridge_bt_surf_var_hard": round(float(sv_v[0, idx]), 5),
+                "ridge_bt_surf_var_clay": round(float(sv_v[1, idx]), 5),
+                "ridge_bt_surf_var_grass": round(float(sv_v[2, idx]), 5),
                 "eff_matches": round(float(em[idx]), 2),
                 "base_spw": base_spw,
-                "model_version": "v7.1",
+                # Rich R1_L2_Offset_Lean player state
+                "elo_overall": rs.get("elo_overall"),
+                "elo_hard": rs.get("elo_hard", rs.get("elo_overall")),
+                "elo_clay": rs.get("elo_clay", rs.get("elo_overall")),
+                "elo_grass": rs.get("elo_grass", rs.get("elo_overall")),
+                "set_elo": rs.get("set_elo"),
+                "game_elo": rs.get("game_elo"),
+                "n_prior": rs.get("n_prior"),
+                "last_match_date": rs.get("last_match_date"),
+                "recent_load_tau21": round(float(rs.get("recent_load_tau21", 0.0)), 3),
+                "serve_form": rs.get("serve_form"),
+                "return_form": rs.get("return_form"),
+                "rank_points": rs.get("rank_points"),
+                "min_3d_asof": rs.get("min_3d_asof", 0.0),
+                "min_14d_asof": rs.get("min_14d_asof", 0.0),
+                "surf30_hard": int(rs.get("surf30_hard", 0)),
+                "surf30_clay": int(rs.get("surf30_clay", 0)),
+                "surf30_grass": int(rs.get("surf30_grass", 0)),
+                # Ridge Serve/Return posterior
+                "rsr_beta_hard": round(float(sr_beta[0]), 4) if sr_beta is not None else None,
+                "rsr_beta_clay": round(float(sr_beta[1]), 4) if sr_beta is not None else None,
+                "rsr_beta_grass": round(float(sr_beta[2]), 4) if sr_beta is not None else None,
+                "rsr_a": round(float(sr_snap["a"][si]), 4) if si is not None else 0.0,
+                "rsr_av": round(float(sr_snap["a_var"][si]), 5) if si is not None else 0.04,
+                "rsr_b": round(float(sr_snap["b"][si]), 4) if si is not None else 0.0,
+                "rsr_bv": round(float(sr_snap["b_var"][si]), 5) if si is not None else 0.04,
+                "rsr_as_hard": round(float(sr_snap["a_s"][0, si]), 4) if si is not None else 0.0,
+                "rsr_as_clay": round(float(sr_snap["a_s"][1, si]), 4) if si is not None else 0.0,
+                "rsr_as_grass": round(float(sr_snap["a_s"][2, si]), 4) if si is not None else 0.0,
+                "rsr_asv_hard": round(float(sr_snap["a_s_var"][0, si]), 5) if si is not None else 0.02,
+                "rsr_asv_clay": round(float(sr_snap["a_s_var"][1, si]), 5) if si is not None else 0.02,
+                "rsr_asv_grass": round(float(sr_snap["a_s_var"][2, si]), 5) if si is not None else 0.02,
+                "rsr_bs_hard": round(float(sr_snap["b_s"][0, si]), 4) if si is not None else 0.0,
+                "rsr_bs_clay": round(float(sr_snap["b_s"][1, si]), 4) if si is not None else 0.0,
+                "rsr_bs_grass": round(float(sr_snap["b_s"][2, si]), 4) if si is not None else 0.0,
+                "rsr_bsv_hard": round(float(sr_snap["b_s_var"][0, si]), 5) if si is not None else 0.02,
+                "rsr_bsv_clay": round(float(sr_snap["b_s_var"][1, si]), 5) if si is not None else 0.02,
+                "rsr_bsv_grass": round(float(sr_snap["b_s_var"][2, si]), 5) if si is not None else 0.02,
+                "model_version": "v7.2_r1_lean",
                 "ratings_as_of": as_of_dt,
                 "updated_at": updated_at,
-            })
+            }
+            rows.append(rec_out)
 
     df_out = pd.DataFrame(rows).sort_values(["tour", "ridge_bt_overall"], ascending=[True, False]).reset_index(drop=True)
     return df_out
 
 
 def build_tourney_cpi_table(prior_matches: float = 40.0) -> pd.DataFrame:
-    """Build empirical tournament court-speed (SPW CPI proxy) table from local Sackmann CSVs.
-
-    Empirically validated on 2020-2025 BO3 Tour matches (n=21,646): adds +57% ATP / +40% WTA
-    serve-point-win R^2 beyond static surface, z=+6.85 on Tiebreaks, t=+5.56 on Total Games.
-    """
+    """Build empirical tournament court-speed (SPW CPI proxy) table from local Sackmann CSVs."""
     raw_dir = DD / "raw" / "github"
     if not raw_dir.exists():
         return pd.DataFrame(columns=["tour", "tourney_name", "surface", "n_matches", "cpi_spw_eb", "cpi_spw_delta"])
@@ -286,7 +719,6 @@ def build_tourney_cpi_table(prior_matches: float = 40.0) -> pd.DataFrame:
         t_dir = raw_dir / tour
         search_dir = t_dir if t_dir.exists() else raw_dir
         for fp in sorted(search_dir.glob(f"{tour}_matches_20*.csv")):
-            # Restrict to modern court/ball era (2015+) so historical surface changes don't bias CPI
             stem_yr = fp.stem.rsplit("_", 1)[-1]
             if not (stem_yr.isdigit() and int(stem_yr) >= 2015):
                 continue
@@ -328,7 +760,7 @@ def build_tourney_cpi_table(prior_matches: float = 40.0) -> pd.DataFrame:
 
 def main() -> None:
     t0 = time.time()
-    print("=== Building Dropshotverse v7 Two-Horizon Ridge BT Ratings (ATP + WTA) ===", flush=True)
+    print("=== Building Dropshotverse v7.2 R1_L2_Offset_Lean Ratings (ATP + WTA) ===", flush=True)
     try:
         bridged_raw = bridge.load_matches_with_bridge(hm)
     except Exception as exc:
@@ -337,17 +769,17 @@ def main() -> None:
     bridged_df, _ = hm.prepare(bridged_raw)
     v7_df = build_v7_ratings_table(bridged_df)
 
-    # Structural anchors before writing
     for tour in ("atp", "wta"):
         sub = v7_df[v7_df["tour"] == tour]
         if len(sub) < 150:
             raise SystemExit(f"v7_ratings anchor FAIL: {tour} only has {len(sub)} rows")
-        print(f"  [{tour.upper()}] {len(sub):,} active players (as of {sub['ratings_as_of'].iloc[0]}). Top 5:")
-        print(sub[["player_name", "ridge_bt_overall", "ridge_bt_hard", "ridge_bt_clay", "ridge_bt_grass", "eff_matches"]].head(5).to_string(index=False))
+        elo_cov = sub["elo_overall"].notna().mean()
+        print(f"  [{tour.upper()}] {len(sub):,} active players (as of {sub['ratings_as_of'].iloc[0]}, Elo cov={100*elo_cov:.1f}%). Top 5:")
+        print(sub[["player_name", "ridge_bt_overall", "elo_overall", "set_elo", "eff_matches"]].head(5).to_string(index=False))
 
     BLOG_DIR.mkdir(parents=True, exist_ok=True)
     v7_df.to_parquet(OUT_PATH, index=False)
-    print(f"Wrote {OUT_PATH} ({len(v7_df):,} rows) in {time.time() - t0:.1f}s")
+    print(f"Wrote {OUT_PATH} ({len(v7_df):,} rows, {len(v7_df.columns)} cols) in {time.time() - t0:.1f}s")
     cpi_df = build_tourney_cpi_table()
     if not cpi_df.empty:
         cpi_df.to_parquet(CPI_OUT_PATH, index=False)
