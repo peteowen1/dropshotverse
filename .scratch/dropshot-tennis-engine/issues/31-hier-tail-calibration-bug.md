@@ -120,3 +120,69 @@ The fix becomes load-bearing the moment anyone sets
 through `set_outcome_dist_for_d` -> `p_set_full`. Turning that on with the
 old maths would have fed a systematically compressed likelihood into every
 state update.
+
+## 2026-12-03: root cause found, it is in the OUTPUT stage, not the state
+
+Replayed `hierarchical_model.py` on the Sackmann archive (`sackmann-archive`
+release) with the CURRENT defaults (SURF_RW_SCALE=0.0 included), eval years
+2022-23 (tune) and 2024-25 (holdout, read once). Scripts and logs:
+`tune_scratch/diagnose_hier_tail.py`, `diagnose_hier_tail_slope.py`, `*.log`.
+
+**1. The tail is still there after D-41.** Holdout (11,078 rows, 2024-25):
+log-loss 0.7145, winner < 1% in 0.79%, < 10% in 6.0%. Frozen-v25
+params + SURF_RW_SCALE=1.0 reproduce the 0.7707 "honest v25" number (0.7719 on
+this replay's 11,078 rows).
+
+**2. `p_winner_hier` ignores the posterior variance it already computes.**
+`run()` writes `d1_var`/`d2_var` next to `d1_mean`/`d2_mean` and then scores
+`p_match(sigmoid(d1_mean), sigmoid(d2_mean))`: a plug-in. The match recursion
+is steeply convex in the point probabilities, so a point-logit uncertainty of
+sd ~0.2 is worth tens of points of match probability. The worst 50 holdout
+rows have mean `d_var` 0.20 against a median of 0.046 overall (thin or
+layoff-inflated state) and a mean |d1-d2| of 0.96 against 0.32: the plug-in is
+most wrong exactly where the state is least certain. 30 of the 50 are WTA.
+
+Integrating `p_match` over `d1~N(d1_mean,d1_var)`, `d2~N(d2_mean,d2_var)`
+(9x9 Gauss-Hermite, no fitted parameter; the state keeps d1 and d2 independent):
+
+| | log-loss | Brier | winner <10% | winner <1% | lowest p given to a winner |
+|---|---|---|---|---|---|
+| plug-in (as written) | 0.7145 | 0.2327 | 6.0% | 0.79% | 3.3e-06 |
+| posterior, var x1.0 | **0.6388** | 0.2202 | 2.0% | 0.04% | 3.4e-03 |
+| posterior, var x4.0 | 0.6177 | 0.2148 | 0.14% | 0.00% | 4.1e-02 |
+
+Accuracy is identical (65.59%): nothing is reordered. On the 2022-23 tune window
+the same ladder is 0.700 / 0.627 / 0.610, so it is not a holdout quirk. x4.0 won
+the tune window but sits at the edge of the grid (0.25..4.0), so it is NOT a
+tuned optimum and not recommended: x1.0 is the one with no free parameter.
+
+It is not a floor. The 0.99+ bucket survives (101 mirrored rows, mean p 0.995,
+actual 0.960) where the plug-in had 786 rows at mean p 0.997 and actual 0.888.
+
+**3. The point-level state is also over-dispersed, and the variance is too
+small to say so.** Regressing observed serve points won (regime-A matches, state
+before the match) on `d`: slope **0.60 ATP / 0.54 WTA**, fitted on 2022-23 and
+re-estimated on 2024-25 at 0.602 / 0.537. A calibrated `d` would have slope 1.
+Using the 2022-23 (a, b) per tour to recalibrate `d` and keeping the plug-in:
+holdout log-loss 0.7145 -> 0.6228, winner <1% 0.79% -> 0.03%, and the slope on
+2024-25 comes out 1.006 / 1.001. So the posterior variance, even used, is still
+too small (x4 beats x1), consistent with the filter over-reacting.
+
+**Hypothesis NOT supported:** that games-as-points in regime B inflate the
+scale. `DSV_REGIME_B_N` 0.02 / 1.0 / 0.5 (2022-23) changed the state (max |d1|
+shift 0.48) but not the slope (0.596 / 0.599 / 0.598 ATP). The cause of the 0.6
+slope is open.
+
+## What changes and what does not
+
+Nothing in `hierarchical_model.py` was changed. `p_winner_hier` (and the
+`hier_logit_pwinner` feature built from it) is what the shipped XGBoost reads,
+so changing it in `run()` would change shipped features on the next rebuild.
+That is a call for Pete. `d1_mean`..`d2_var` and the three
+`hier_d*` features are untouched by anything here.
+
+Candidate fix, smallest first: (a) add `p_winner_hier_pp` (posterior-predictive,
+var x1.0) as a NEW column, via the table in `diagnose_hier_tail.py`, leave the
+old one alone; (b) then screen it as a feature on 2022-23 against
+`hier_logit_pwinner`; (c) only then think about x>1 variance or the (a, b)
+recalibration, which need a reason beyond "it scored better".

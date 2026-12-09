@@ -1,0 +1,7 @@
+fit on 2022-23 (a, b): {'atp': (0.226, 0.599), 'wta': (0.125, 0.536)}
+same fit re-estimated on 2024-25 raw d (slope should stay <1): {'atp': (0.23, 0.602), 'wta': (0.12, 0.537)}
+slope of RECALIBRATED d on 2024-25 serve points (want ~1): {'atp': (0.003, 1.006), 'wta': (-0.005, 1.001)}
+2022-23 plug-in (as shipped) n=10904 ll=0.70014 brier=0.22796 acc=0.6613 p<10%=0.0593 p<1%=0.0073 min=1.11e-07 top50=0.0442
+2022-23 plug-in, d recalibrated n=10904 ll=0.61119 brier=0.21170 acc=0.6613 p<10%=0.0085 p<1%=0.0001 min=8.40e-04 top50=0.0240
+2024-25 plug-in (as shipped) n=11078 ll=0.71468 brier=0.23272 acc=0.6554 p<10%=0.0599 p<1%=0.0079 min=1.56e-06 top50=0.0424
+2024-25 plug-in, d recalibrated n=11078 ll=0.62279 brier=0.21610 acc=0.6554 p<10%=0.0088 p<1%=0.0003 min=4.77e-03 top50=0.0232
