@@ -99,6 +99,14 @@ jobs:
           python build_blog_data.py --ratings-only
           echo "::notice::build_blog_data --ratings-only took $(( $(date +%s) - start )) s"
 
+      - name: Build v7 Two-Horizon Ridge BT ratings (v7_ratings.parquet)
+        working-directory: dropshotdata/scripts
+        shell: bash
+        run: |
+          start=$(date +%s)
+          python export_v7_live_ratings.py
+          echo "::notice::export_v7_live_ratings took $(( $(date +%s) - start )) s"
+
       - name: Validate
         shell: bash
         run: |
@@ -109,6 +117,11 @@ jobs:
           print(d.shape, "as of", d["ratings_as_of"].iloc[0])
           for t in ("atp", "wta"):
               print(t, d[d.tour == t].nlargest(5, "bt_rating")[["player_name", "elo_overall", "bt_rating"]].to_string(index=False))
+          v7 = pd.read_parquet("dropshotdata/blog/v7_ratings.parquet")
+          req = {"ridge_bt_overall", "elo_overall", "rsr_a", "set_elo"}
+          missing = req - set(v7.columns)
+          assert not missing, f"v7_ratings.parquet missing v7.2 R1-Lean columns: {missing}"
+          print(f"v7_ratings.parquet verified: {v7.shape} (Elo cov={100*v7['elo_overall'].notna().mean():.1f}%)")
           EOF
 
       - uses: actions/setup-node@v7
@@ -126,12 +139,26 @@ jobs:
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "::error::Cloudflare secrets not set"; exit 1
           fi
-          npm install -g wrangler
+          npm install -g wrangler@4
           for attempt in 1 2 3; do
             wrangler r2 object put inthegame-data/tennis/ratings.parquet --file dropshotdata/blog/ratings.parquet --cache-control "public, max-age=300" --remote && break
             echo "::warning::upload attempt $attempt failed"; sleep $(( 2 ** attempt ))
             [ $attempt -eq 3 ] && exit 1
           done
+          if [ -f dropshotdata/blog/v7_ratings.parquet ]; then
+            for attempt in 1 2 3; do
+              wrangler r2 object put inthegame-data/tennis/v7_ratings.parquet --file dropshotdata/blog/v7_ratings.parquet --cache-control "public, max-age=300" --remote && break
+              echo "::warning::v7 upload attempt $attempt failed"; sleep $(( 2 ** attempt ))
+              [ $attempt -eq 3 ] && exit 1
+            done
+          fi
+          if [ -f dropshotdata/blog/v7_tourney_cpi.parquet ]; then
+            for attempt in 1 2 3; do
+              wrangler r2 object put inthegame-data/tennis/v7_tourney_cpi.parquet --file dropshotdata/blog/v7_tourney_cpi.parquet --cache-control "public, max-age=300" --remote && break
+              echo "::warning::v7 CPI upload attempt $attempt failed"; sleep $(( 2 ** attempt ))
+              [ $attempt -eq 3 ] && exit 1
+            done
+          fi
 
       - name: Verify the published copy
         if: ${{ !inputs.dry_run }}

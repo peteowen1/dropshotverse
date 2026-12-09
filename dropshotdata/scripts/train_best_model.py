@@ -305,7 +305,14 @@ def merge_hier(feat: pd.DataFrame, hier_preds_path: Path) -> pd.DataFrame:
     j["hier_dvar_diff"] = np.where(y == 1, d1v - d2v, d2v - d1v)
     j["hier_dvar_sum"] = d1v + d2v
 
-    p_hier = j["p_winner_hier"].values.astype(float)
+    if os.environ.get("DSV_USE_GH_PHYSICS", "0") == "1":
+        from tennis_physics_gh import p_match_gh_vec
+        bo_arr = j["best_of"].fillna(3).astype(int).values
+        dt10 = (j["tourney_level"].astype(str).values == "G") & (pd.to_datetime(j["date"]).dt.year.values >= 2022)
+        p_hier = p_match_gh_vec(d1m, d1v, d2m, d2v, best_of=bo_arr,
+                                sigma_form=0.22, rho_form=0.85, deciding_tb_10=dt10)
+    else:
+        p_hier = j["p_winner_hier"].values.astype(float)
     p_hier_sideA = np.clip(np.where(y == 1, p_hier, 1 - p_hier), 1e-6, 1 - 1e-6)
     j["hier_logit_pwinner"] = np.log(p_hier_sideA / (1 - p_hier_sideA))
     return j.drop(columns=["d1_mean", "d1_var", "d2_mean", "d2_var", "p_winner_hier"])
