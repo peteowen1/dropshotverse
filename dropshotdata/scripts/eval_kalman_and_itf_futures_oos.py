@@ -1,14 +1,14 @@
-"""Online Adaptive State-Space Kalman Filter Transfer to Tennis + On-Disk ITF Futures for ATP Challengers.
+"""Online Adaptive State-Space Kalman Filter Transfer to Tennis + On-Disk ITF Futures (ATP & WTA).
 
 Tests two high-leverage cross-domain hypotheses strictly out-of-sample against Betfair Exchange
 Balanced Opening (`0.98 <= ov <= 1.10`) and Closing (`2023-2026`) odds:
   1. Cross-Domain Transfer from Darts: Does a layoff-adaptive Kalman skill filter
      (where uncertainty `P_t = P_{t-1} + q_day * dt_days` inflates during injury/off-season
      layoffs, using logistic Elo-Kalman + surface state updates) improve ATP Tour, WTA Tour,
-     and ATP Challengers vs standard fixed-K Elo?
-  2. ITF Futures Archive (`atp_matches_futures_2018..2026.csv`, ALREADY on disk!):
-     Does feeding 70k+ ITF Futures matches alongside Tour + Challengers close the rank 250-700
-     blind spot on ATP Challengers & Qualifying (strictly balanced Betfair Open & Close)?
+     ATP Challengers, and WTA 125/Quali/ITF vs standard fixed-K Elo?
+  2. ITF Futures Archive (`atp_matches_futures_2018..2026.csv` & `wta_matches_qual_itf_2018..2026.csv`):
+     Does feeding 126k+ ATP ITF Futures and 217k+ WTA 125/Quali/ITF matches close the lower-tier
+     blind spot strictly OOS vs Betfair Balanced Open & Close?
 """
 from __future__ import annotations
 
@@ -20,9 +20,18 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy import stats
 
 RAW_DIR = pathlib.Path(r"C:\dev\dropshotverse\dropshotdata\raw\github")
 BF_DIR = pathlib.Path(r"C:\dev\local_odds_cache\betfair")
+
+ROUND_ORDER: dict[str, int] = {
+    "Q1": 1, "Q2": 2, "Q3": 3, "Q4": 4,
+    "ER": 5, "RR": 6,
+    "R128": 10, "R64": 20, "R32": 30, "R16": 40,
+    "QF": 50, "SF": 60, "BR": 65, "F": 70,
+}
+WTA_CHALL_QUALI_LEVELS = {"C", "I", "G", "P", "PM", "W"}
 
 
 def _norm(s: Any) -> str:
@@ -37,49 +46,120 @@ def _last_name(s: str) -> str:
     return parts[-1] if parts else ""
 
 
-def _ll(y: np.ndarray, p: np.ndarray) -> float:
+def _ll_vec(y: np.ndarray, p: np.ndarray) -> np.ndarray:
     p = np.clip(p, 1e-6, 1.0 - 1e-6)
-    return float(-np.mean(y * np.log(p) + (1.0 - y) * np.log(1.0 - p)))
+    return -(y * np.log(p) + (1.0 - y) * np.log(1.0 - p))
 
 
-def load_sackmann_matches(tour: str, include_chall: bool = False, include_futures: bool = False, min_year: int = 2018) -> pd.DataFrame:
+def _ll(y: np.ndarray, p: np.ndarray) -> float:
+    return float(np.mean(_ll_vec(y, p)))
+
+
+def _paired_pval(d: np.ndarray) -> float:
+    if len(d) < 5:
+        return float("nan")
+    sd = float(np.std(d, ddof=1))
+    if sd <= 1e-12:
+        return 1.0
+    t = float(np.mean(d)) / (sd / math.sqrt(len(d)))
+    return float(2.0 * (1.0 - stats.norm.cdf(abs(t))))
+
+
+def load_sackmann_matches(
+    tour: str,
+    include_chall: bool = False,
+    include_futures: bool = False,
+    min_year: int = 2018,
+) -> pd.DataFrame:
     t_dir = RAW_DIR / tour
-    files: list[tuple[pathlib.Path, str]] = []
+    use_cols = {
+        "tourney_date", "tourney_name", "tourney_level", "surface",
+        "winner_id", "winner_name", "loser_id", "loser_name",
+        "score", "round", "match_num",
+    }
+    parts: list[pd.DataFrame] = []
+
     for yr in range(min_year, 2027):
         p_main = t_dir / f"{tour}_matches_{yr}.csv"
         if p_main.exists():
-            files.append((p_main, "main"))
-        if include_chall:
-            p_ch = t_dir / f"{tour}_matches_qual_chall_{yr}.csv"
-            if p_ch.exists():
-                files.append((p_ch, "chall"))
-        if include_futures:
-            p_fu = t_dir / f"{tour}_matches_futures_{yr}.csv"
-            if p_fu.exists():
-                files.append((p_fu, "futures"))
+            try:
+                d = pd.read_csv(p_main, usecols=lambda c: c in use_cols, low_memory=False)
+                if not d.empty:
+                    d["src_tier"] = "main"
+                    d["sub_tier"] = "main"
+                    parts.append(d)
+            except Exception:
+                pass
 
-    parts = []
-    use_cols = {"tourney_date", "tourney_name", "tourney_level", "surface", "winner_id", "winner_name", "loser_id", "loser_name", "score", "round"}
-    for fp, src in files:
-        try:
-            d = pd.read_csv(fp, usecols=lambda c: c in use_cols, low_memory=False)
-        except Exception:
-            continue
-        if d.empty:
-            continue
-        d["src_tier"] = src
-        parts.append(d)
+        if tour == "wta":
+            # WTA stores WTA 125 ('C'), Tour Qualifiers ('I','G','P','PM','W'), AND ITF ('15'..'100')
+            # inside `wta_matches_qual_itf_{yr}.csv`.
+            if include_chall or include_futures:
+                p_qi = t_dir / f"wta_matches_qual_itf_{yr}.csv"
+                if p_qi.exists():
+                    try:
+                        d = pd.read_csv(p_qi, usecols=lambda c: c in use_cols, low_memory=False)
+                        if not d.empty:
+                            lv = d["tourney_level"].astype(str).str.strip().str.upper()
+                            is_cq = lv.isin(WTA_CHALL_QUALI_LEVELS)
+                            d["src_tier"] = np.where(is_cq, "chall", "futures")
+                            d["sub_tier"] = np.where(lv == "C", "wta125", np.where(is_cq, "quali", "itf"))
+                            keep_tiers = set()
+                            if include_chall:
+                                keep_tiers.add("chall")
+                            if include_futures:
+                                keep_tiers.add("futures")
+                            d = d[d["src_tier"].isin(keep_tiers)].copy()
+                            if not d.empty:
+                                parts.append(d)
+                    except Exception:
+                        pass
+        else:
+            if include_chall:
+                p_ch = t_dir / f"{tour}_matches_qual_chall_{yr}.csv"
+                if p_ch.exists():
+                    try:
+                        d = pd.read_csv(p_ch, usecols=lambda c: c in use_cols, low_memory=False)
+                        if not d.empty:
+                            lv = d["tourney_level"].astype(str).str.strip().str.upper()
+                            d["src_tier"] = "chall"
+                            d["sub_tier"] = np.where(lv == "C", "chall", "quali")
+                            parts.append(d)
+                    except Exception:
+                        pass
+            if include_futures:
+                p_fu = t_dir / f"{tour}_matches_futures_{yr}.csv"
+                if p_fu.exists():
+                    try:
+                        d = pd.read_csv(p_fu, usecols=lambda c: c in use_cols, low_memory=False)
+                        if not d.empty:
+                            d["src_tier"] = "futures"
+                            d["sub_tier"] = "itf"
+                            parts.append(d)
+                    except Exception:
+                        pass
+
     df = pd.concat(parts, ignore_index=True)
     df["dt"] = pd.to_datetime(df["tourney_date"].astype(str).str.slice(0, 8), format="%Y%m%d", errors="coerce")
     df = df.dropna(subset=["dt", "winner_name", "loser_name"]).copy()
-    # Skip walkovers / retirements with zero games if score == 'W/O'
+    # Skip walkovers / defaults
     df = df[~df["score"].astype(str).str.upper().str.contains("W/O|DEF", na=False)].copy()
-    df["surf"] = df["surface"].fillna("Hard").astype(str).str.lower().map(lambda s: "clay" if "clay" in s else ("grass" if "grass" in s else "hard"))
+    df["surf"] = df["surface"].fillna("Hard").astype(str).str.lower().map(
+        lambda s: "clay" if "clay" in s else ("grass" if "grass" in s else "hard")
+    )
     df["w_id"] = df["winner_id"].astype(str).str.replace(r"\.0$", "", regex=True)
     df["l_id"] = df["loser_id"].astype(str).str.replace(r"\.0$", "", regex=True)
     df["w_norm"] = df["winner_name"].map(_norm)
     df["l_norm"] = df["loser_name"].map(_norm)
-    df = df.sort_values(["dt", "tourney_name"]).reset_index(drop=True)
+    df["round_str"] = df["round"].fillna("").astype(str).str.strip().str.upper()
+    df["round_ord"] = df["round_str"].map(ROUND_ORDER).fillna(35).astype(int)
+    df["mnum"] = pd.to_numeric(df.get("match_num"), errors="coerce").fillna(0).astype(int)
+    # Deduplicate any cross-file duplicates (prefer main > chall > futures)
+    tier_prio = {"main": 0, "chall": 1, "futures": 2}
+    df["_tp"] = df["src_tier"].map(tier_prio).fillna(3)
+    df = df.sort_values(["dt", "tourney_name", "round_ord", "mnum", "_tp"])
+    df = df.drop_duplicates(subset=["dt", "w_id", "l_id", "round_str"], keep="first")
+    df = df.drop(columns=["_tp"]).reset_index(drop=True)
     return df
 
 
@@ -109,7 +189,7 @@ def run_elo_and_kalman(
     sd_sum_arr = np.empty(n, dtype=np.float64)
     seen_both = np.zeros(n, dtype=bool)
 
-    dts = (df["dt"].astype("int64") // 86_400_000_000_000).values
+    dts = (df["dt"] - pd.Timestamp("1970-01-01")).dt.days.values
     wids = df["w_id"].values
     lids = df["l_id"].values
     surfs = df["surf"].values
@@ -171,7 +251,7 @@ def run_elo_and_kalman(
         kal_smu[(w, s)] = 0.96 * sw + 0.12 * err
         kal_smu[(l, s)] = 0.96 * sl - 0.12 * err
 
-    out = df[["dt", "tourney_name", "src_tier", "surf", "w_norm", "l_norm"]].copy()
+    out = df[["dt", "tourney_name", "src_tier", "sub_tier", "surf", "w_id", "l_id", "round_str", "w_norm", "l_norm"]].copy()
     out["p_elo"] = p_elo_arr
     out["p_kal"] = p_kal_arr
     out["p_hyb"] = 0.5 * p_elo_arr + 0.5 * p_kal_arr
@@ -225,74 +305,164 @@ def load_betfair_tennis() -> pd.DataFrame:
     return res
 
 
-def join_and_eval(label: str, scored: pd.DataFrame, bf: pd.DataFrame, tier_filter: str) -> None:
-    sub = scored[(scored["src_tier"] == tier_filter) & (scored["dt"] >= pd.Timestamp("2023-01-01"))].copy()
+def join_betfair(
+    scored: pd.DataFrame,
+    bf: pd.DataFrame,
+    tier_filter: str | list[str],
+    filter_col: str = "src_tier",
+    max_gap_days: int = 10,
+) -> pd.DataFrame:
+    tiers = [tier_filter] if isinstance(tier_filter, str) else list(tier_filter)
+    sub = scored[scored[filter_col].isin(tiers) & (scored["dt"] >= pd.Timestamp("2023-01-01"))].copy()
+    if sub.empty:
+        return sub
     sub["w_last"] = sub["w_norm"].map(_last_name)
     sub["l_last"] = sub["l_norm"].map(_last_name)
 
-    # Exact +/- 2d date join on (w_last, l_last) with full-name overlap check
-    m_parts = []
-    for sh in (0, 1, -1, 2, -2):
-        b2 = bf.copy()
-        b2["dt"] = b2["bf_date"] + pd.Timedelta(days=sh)
-        m = sub.merge(b2, on=["dt", "w_last", "l_last"], suffixes=("", "_bf"))
-        m["abs_sh"] = abs(sh)
-        m_parts.append(m)
-    jm = pd.concat(m_parts, ignore_index=True)
+    jm = sub.merge(bf, on=["w_last", "l_last"], suffixes=("", "_bf"))
     # Guard against same-surname collisions via first-char match
     jm = jm[(jm["w_norm"].str[:1] == jm["w_norm_bf"].str[:1]) & (jm["l_norm"].str[:1] == jm["l_norm_bf"].str[:1])]
-    jm = jm.sort_values("abs_sh").drop_duplicates("market_id").copy()
-    jm = jm[jm["cl_p_w"].notna() & (jm["cl_p_w"] > 0.01) & (jm["cl_p_w"] < 0.99)]
+    jm["gap"] = (jm["bf_date"] - jm["dt"]).dt.days
+    jm = jm[(jm["gap"] >= -2) & (jm["gap"] <= max_gap_days)].copy()
+    jm["abs_gap"] = jm["gap"].abs()
+    jm = jm.sort_values("abs_gap").drop_duplicates("market_id").drop_duplicates(["dt", "w_id", "l_id", "round_str"]).copy()
+    jm = jm[jm["cl_p_w"].notna() & (jm["cl_p_w"] > 0.01) & (jm["cl_p_w"] < 0.99)].copy()
+    return jm
 
-    y = np.ones(len(jm), dtype=float)  # winner is always row side 1 (symmetric check via p vs 1-p below)
-    # Randomize orientation 50/50 for unbiased binary metrics
+
+def _eval_roi(yy: np.ndarray, pm: np.ndarray, op_p: np.ndarray, op_ok: np.ndarray, o1: np.ndarray, o0: np.ndarray, edge: float) -> tuple[int, float]:
+    b1 = op_ok & ((pm - op_p) >= edge) & (o1 > 1.01) & (o1 <= 8.0)
+    b0 = op_ok & (((1.0 - pm) - (1.0 - op_p)) >= edge) & (o0 > 1.01) & (o0 <= 8.0)
+    pnl = np.concatenate([
+        np.where(yy[b1] == 1, (o1[b1] - 1.0) * 0.98, -1.0),
+        np.where(yy[b0] == 0, (o0[b0] - 1.0) * 0.98, -1.0),
+    ])
+    return len(pnl), (float(np.mean(pnl)) * 100.0 if len(pnl) > 0 else float("nan"))
+
+
+def join_and_eval(
+    label: str,
+    scored: pd.DataFrame,
+    bf: pd.DataFrame,
+    tier_filter: str | list[str],
+    filter_col: str = "src_tier",
+    max_gap_days: int = 10,
+) -> pd.DataFrame:
+    jm = join_betfair(scored, bf, tier_filter, filter_col=filter_col, max_gap_days=max_gap_days)
+    if len(jm) < 20:
+        print(f"\n=== {label} (n={len(jm)} — too few matches) ===")
+        return jm
+
+    # Randomize orientation 50/50 deterministically by market_id for unbiased binary metrics
     rng = np.random.default_rng(42)
+    jm = jm.sort_values("market_id").reset_index(drop=True)
     flip = rng.random(len(jm)) < 0.5
     yy = np.where(flip, 0.0, 1.0)
     cl_p = np.where(flip, 1.0 - jm["cl_p_w"].values, jm["cl_p_w"].values)
     op_ok = jm["op_p_w"].notna().values
     op_p = np.where(flip, 1.0 - jm["op_p_w"].fillna(0.5).values, jm["op_p_w"].fillna(0.5).values)
-    o_cl_1 = np.where(flip, jm["cl_o_l"].values, jm["cl_o_w"].values)
-    o_cl_0 = np.where(flip, jm["cl_o_w"].values, jm["cl_o_l"].values)
     o_op_1 = np.where(flip, jm["op_o_l"].values, jm["op_o_w"].values)
     o_op_0 = np.where(flip, jm["op_o_w"].values, jm["op_o_l"].values)
 
     print(f"\n=== {label} (2023-2026 OOS n={len(jm):,} Close | n={int(op_ok.sum()):,} Balanced Open | seen_both={jm['seen_both'].mean()*100:.1f}%) ===")
-    ll_cl = _ll(yy, cl_p)
-    ll_op = _ll(yy[op_ok], op_p[op_ok]) if op_ok.sum() >= 50 else np.nan
+    v_cl = _ll_vec(yy, cl_p)
+    ll_cl = float(np.mean(v_cl))
+    v_op = _ll_vec(yy[op_ok], op_p[op_ok]) if op_ok.sum() >= 30 else None
+    ll_op = float(np.mean(v_op)) if v_op is not None else float("nan")
+    v_elo_cl = _ll_vec(yy, np.where(flip, 1.0 - jm["p_elo"].values, jm["p_elo"].values))
+
     for col, nm in [("p_elo", "Fixed-K Elo"), ("p_kal", "Online Adaptive Kalman"), ("p_hyb", "50/50 Elo+Kalman")]:
         pm = np.where(flip, 1.0 - jm[col].values, jm[col].values)
-        llm = _ll(yy, pm)
-        llm_op = _ll(yy[op_ok], pm[op_ok]) if op_ok.sum() >= 50 else np.nan
-        # >=3pp Balanced Open ROI (2% comm, cap <= 8)
-        b1 = op_ok & ((pm - op_p) >= 0.03) & (o_op_1 > 1.01) & (o_op_1 <= 8.0)
-        b0 = op_ok & (((1 - pm) - (1 - op_p)) >= 0.03) & (o_op_0 > 1.01) & (o_op_0 <= 8.0)
-        pnl_op = np.concatenate([np.where(yy[b1] == 1, (o_op_1[b1] - 1) * 0.98, -1.0),
-                                 np.where(yy[b0] == 0, (o_op_0[b0] - 1) * 0.98, -1.0)])
-        roi_op = float(np.mean(pnl_op)) * 100.0 if len(pnl_op) > 0 else np.nan
-        print(f"  {nm:24s} | Close LL={llm:.5f} (vs BF {ll_cl:.5f}, d={llm-ll_cl:+.5f}) | BalOpen LL={llm_op:.5f} (vs BF {ll_op:.5f}, d={llm_op-ll_op:+.5f}) | Open>=3pp: {len(pnl_op):4d}b {roi_op:+5.2f}%")
+        vm = _ll_vec(yy, pm)
+        llm = float(np.mean(vm))
+        p_vs_elo = _paired_pval(vm - v_elo_cl) if col != "p_elo" else float("nan")
+        d_elo = llm - float(np.mean(v_elo_cl))
+        if v_op is not None:
+            vm_op = _ll_vec(yy[op_ok], pm[op_ok])
+            llm_op = float(np.mean(vm_op))
+            p_vs_op = _paired_pval(vm_op - v_op)
+        else:
+            llm_op, p_vs_op = float("nan"), float("nan")
+        n3, roi3 = _eval_roi(yy, pm, op_p, op_ok, o_op_1, o_op_0, 0.03)
+        n5, roi5 = _eval_roi(yy, pm, op_p, op_ok, o_op_1, o_op_0, 0.05)
+        elo_str = f" | dElo={d_elo:+.5f} (p={p_vs_elo:.4g})" if col != "p_elo" else " | (baseline Elo)"
+        print(
+            f"  {nm:24s} | Close LL={llm:.5f} (vs BF {ll_cl:.5f}, d={llm-ll_cl:+.5f}){elo_str}"
+            f" | BalOpen LL={llm_op:.5f} (vs BF {ll_op:.5f}, d={llm_op-ll_op:+.5f}, p={p_vs_op:.4g})"
+            f" | Op>=3pp: {n3:4d}b {roi3:+5.2f}% | Op>=5pp: {n5:4d}b {roi5:+5.2f}%"
+        )
+    return jm
+
+
+def _paired_compare_runs(label: str, jm_a: pd.DataFrame, jm_b: pd.DataFrame, col: str = "p_kal") -> None:
+    """Paired OOS log-loss delta between two runs (B minus A; negative = B better) on common market_ids."""
+    m = jm_a[["market_id", col]].merge(jm_b[["market_id", col]], on="market_id", suffixes=("_a", "_b"))
+    if len(m) < 20:
+        return
+    y = np.ones(len(m), dtype=float)
+    la = _ll_vec(y, m[f"{col}_a"].values)
+    lb = _ll_vec(y, m[f"{col}_b"].values)
+    diff = lb - la
+    pv = _paired_pval(diff)
+    print(f"  [Paired {label} ({col}) on common n={len(m):,}] LL_A={la.mean():.5f} -> LL_B={lb.mean():.5f} | dLL={diff.mean():+.5f} (p={pv:.4g})")
 
 
 def main() -> None:
     bf = load_betfair_tennis()
     print(f"Loaded Betfair Tennis 2023-2026: {len(bf):,} clean 2-runner markets")
 
-    # 1. WTA Main Tour: Fixed-K Elo vs Online Adaptive Kalman
-    wta_df = load_sackmann_matches("wta", include_chall=True, include_futures=False, min_year=2018)
-    wta_sc = run_elo_and_kalman(wta_df)
-    join_and_eval("WTA Tour (Transfer Test)", wta_sc, bf, "main")
+    # =========================================================================
+    # 1. WTA: Main-only (before fix) vs +WTA 125/Quali vs +WTA 125/Quali + ITF
+    # =========================================================================
+    wta_main_only = load_sackmann_matches("wta", include_chall=False, include_futures=False, min_year=2018)
+    print(f"\n[WTA Main-Only] {len(wta_main_only):,} matches")
+    sc_wta_main = run_elo_and_kalman(wta_main_only)
+    jm_wta_main_0 = join_and_eval("WTA Main Tour (Main-Only / Before Fix)", sc_wta_main, bf, "main")
 
-    # 2. ATP Tour + Challengers WITHOUT ITF Futures
+    wta_cq = load_sackmann_matches("wta", include_chall=True, include_futures=False, min_year=2018)
+    print(f"\n[WTA Main + 125/Quali] {len(wta_cq):,} matches (chall/quali={(wta_cq['src_tier']=='chall').sum():,})")
+    sc_wta_cq = run_elo_and_kalman(wta_cq)
+    jm_wta_main_cq = join_and_eval("WTA Main Tour (+ WTA 125/Quali, No ITF)", sc_wta_cq, bf, "main")
+    jm_wta_cq_noitf = join_and_eval("WTA 125 + Quali (NO ITF Futures)", sc_wta_cq, bf, "chall")
+
+    wta_all = load_sackmann_matches("wta", include_chall=True, include_futures=True, min_year=2018)
+    print(
+        f"\n[WTA Main + 125/Quali + ITF Futures] {len(wta_all):,} matches "
+        f"(main={(wta_all['src_tier']=='main').sum():,}, "
+        f"wta125={(wta_all['sub_tier']=='wta125').sum():,}, "
+        f"quali={(wta_all['sub_tier']=='quali').sum():,}, "
+        f"itf={(wta_all['src_tier']=='futures').sum():,})"
+    )
+    sc_wta_all = run_elo_and_kalman(wta_all)
+    jm_wta_main_all = join_and_eval("WTA Main Tour (+ WTA 125/Quali + ITF Futures!)", sc_wta_all, bf, "main")
+    jm_wta_cq_all = join_and_eval("WTA 125 + Quali (+ ITF Futures 2018-26!)", sc_wta_all, bf, "chall")
+    join_and_eval("  -> WTA 125 ONLY (+ ITF Futures)", sc_wta_all, bf, "wta125", filter_col="sub_tier")
+    join_and_eval("  -> WTA Tour Quali ONLY (+ ITF Futures)", sc_wta_all, bf, "quali", filter_col="sub_tier")
+    join_and_eval("WTA ITF Futures (+ Main + 125/Quali + ITF)", sc_wta_all, bf, "futures")
+
+    print("\n--- WTA Paired Before/After Comparisons ---")
+    _paired_compare_runs("WTA Main: Main-Only -> +125/Quali", jm_wta_main_0, jm_wta_main_cq, "p_kal")
+    _paired_compare_runs("WTA Main: Main-Only -> +125/Quali+ITF", jm_wta_main_0, jm_wta_main_all, "p_kal")
+    _paired_compare_runs("WTA Main: +125/Quali -> +125/Quali+ITF", jm_wta_main_cq, jm_wta_main_all, "p_kal")
+    _paired_compare_runs("WTA 125/Quali: No-ITF -> +ITF", jm_wta_cq_noitf, jm_wta_cq_all, "p_kal")
+    _paired_compare_runs("WTA 125/Quali: No-ITF -> +ITF", jm_wta_cq_noitf, jm_wta_cq_all, "p_elo")
+
+    # =========================================================================
+    # 2. ATP: Main + Challengers (No ITF vs +ITF Futures)
+    # =========================================================================
     atp_no_itf = load_sackmann_matches("atp", include_chall=True, include_futures=False, min_year=2018)
     sc_no_itf = run_elo_and_kalman(atp_no_itf)
-    join_and_eval("ATP Main Tour (No ITF)", sc_no_itf, bf, "main")
-    join_and_eval("ATP Challengers (NO ITF Futures)", sc_no_itf, bf, "chall")
+    jm_atp_m0 = join_and_eval("ATP Main Tour (No ITF)", sc_no_itf, bf, "main")
+    jm_atp_c0 = join_and_eval("ATP Challengers (NO ITF Futures)", sc_no_itf, bf, "chall")
 
-    # 3. ATP Tour + Challengers WITH On-Disk ITF Futures (2018-2026)!
     atp_with_itf = load_sackmann_matches("atp", include_chall=True, include_futures=True, min_year=2018)
-    print(f"\nLoaded ATP + Challengers + ITF Futures: {len(atp_with_itf):,} total matches (ITF={(atp_with_itf['src_tier']=='futures').sum():,})")
+    print(f"\n[ATP + Challengers + ITF Futures] {len(atp_with_itf):,} total matches (ITF={(atp_with_itf['src_tier']=='futures').sum():,})")
     sc_with_itf = run_elo_and_kalman(atp_with_itf)
-    join_and_eval("ATP Challengers (+ ITF Futures 2018-26!)", sc_with_itf, bf, "chall")
+    jm_atp_m1 = join_and_eval("ATP Main Tour (+ ITF Futures 2018-26!)", sc_with_itf, bf, "main")
+    jm_atp_c1 = join_and_eval("ATP Challengers (+ ITF Futures 2018-26!)", sc_with_itf, bf, "chall")
+    print("\n--- ATP Paired Before/After Comparisons ---")
+    _paired_compare_runs("ATP Main: No-ITF -> +ITF", jm_atp_m0, jm_atp_m1, "p_kal")
+    _paired_compare_runs("ATP Challengers: No-ITF -> +ITF", jm_atp_c0, jm_atp_c1, "p_kal")
 
 
 if __name__ == "__main__":
