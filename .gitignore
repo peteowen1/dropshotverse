@@ -33,6 +33,7 @@ dropshotdata/blog/us_open_2026_live_predictions.json
 dropshotdata/blog/us_open_2026_drawonly.json
 dropshotdata/blog/upcoming_draw.json
 dropshotdata/blog/v7_r1_lean_models/
+dropshotdata/blog/v7_r1_lean_models.zip
 
 # wrangler's local cache/temp dir (created wherever it's invoked from)
 .wrangler/

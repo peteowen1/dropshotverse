@@ -43,6 +43,7 @@ SCRATCH_DIR = DD / "tune_scratch"
 OUT_PATH = BLOG_DIR / "v7_ratings.parquet"
 CPI_OUT_PATH = BLOG_DIR / "v7_tourney_cpi.parquet"
 BUNDLE_DIR = BLOG_DIR / "v7_r1_lean_models"
+BUNDLE_R2_URL = "https://data.inthegame.blog/tennis/v7_r1_lean_models.zip"
 
 BASE_SPW_BY_TOUR = {"atp": 0.635, "wta": 0.560}
 BASE_SPW_BY_TOUR_SURFACE = {
@@ -83,12 +84,26 @@ def _f(v: Any, default: float = 0.0) -> float:
 
 
 def _load_r1_lean_bundle() -> dict[str, Any] | None:
-    """Lazy-load frozen v7.2 R1_L2_Offset_Lean boosters + meta.json once per process."""
+    """Lazy-load frozen v7.2 R1_L2_Offset_Lean boosters + meta.json once per process.
+
+    Auto-fetches `v7_r1_lean_models.zip` from R2 if not cached locally.
+    """
     global _BUNDLE_CACHE, _BUNDLE_CHECKED
     if _BUNDLE_CHECKED:
         return _BUNDLE_CACHE
     _BUNDLE_CHECKED = True
     meta_path = BUNDLE_DIR / "meta.json"
+    if not meta_path.exists():
+        try:
+            import io, urllib.request, zipfile
+            req = urllib.request.Request(BUNDLE_R2_URL, headers={"User-Agent": "dropshotverse-v72/1.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read()
+            BUNDLE_DIR.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                zf.extractall(BUNDLE_DIR)
+        except Exception:
+            return None
     if not meta_path.exists():
         return None
     try:
