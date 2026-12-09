@@ -117,6 +117,11 @@ jobs:
           print(d.shape, "as of", d["ratings_as_of"].iloc[0])
           for t in ("atp", "wta"):
               print(t, d[d.tour == t].nlargest(5, "bt_rating")[["player_name", "elo_overall", "bt_rating"]].to_string(index=False))
+          v7 = pd.read_parquet("dropshotdata/blog/v7_ratings.parquet")
+          req = {"ridge_bt_overall", "elo_overall", "rsr_a", "set_elo"}
+          missing = req - set(v7.columns)
+          assert not missing, f"v7_ratings.parquet missing v7.2 R1-Lean columns: {missing}"
+          print(f"v7_ratings.parquet verified: {v7.shape} (Elo cov={100*v7['elo_overall'].notna().mean():.1f}%)")
           EOF
 
       - uses: actions/setup-node@v7
