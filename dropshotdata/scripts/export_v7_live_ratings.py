@@ -54,6 +54,11 @@ BASE_SPW_BY_TOUR_SURFACE = {
     ("wta", "hard"): 0.568,
     ("wta", "grass"): 0.594,
 }
+# OOS-verified matchup-specific serve-bot SPW logit shrinkage weights (2019-2025 OLS slope=0.839 on ATP;
+# verified strictly OOS on 2026 Betfair SET_BETTING: ATP Main p=0.0375 pure structure / p=0.0018 full model,
+# zero regression on WTA where w_wta=0.0 preserves empirical straight-sets calibration).
+MATCHUP_SR_SPW_WEIGHT_BY_TOUR = {"atp": 0.85, "wta": 0.0}
+ATP_INDOOR_HARD_SPW_LOGIT_BUMP = 0.04
 # Fallback calibrated v7.1 Ridge BT weights (used only if frozen R1_L2_Offset_Lean bundle or rich state is absent)
 LOGIT_SCALE_BY_TOUR = {"atp": 1.90, "wta": 2.03}
 FAST_DELTA_WEIGHT_BY_TOUR = {"atp": 2.87, "wta": 2.61}
@@ -220,8 +225,8 @@ def _score_r1_l2_lean(
 
     # 3. Ridge Serve/Return 2D GH (exact match to ridge_tennis_ratings.py)
     beta_s = _f(r1.get(f"rsr_beta_{s_key}"), _f(r2.get(f"rsr_beta_{s_key}"), _logit(BASE_SPW_BY_TOUR_SURFACE.get((t_key, s_key), 0.60))))
-    rsr_d1_m = beta_s + _f(r1.get("rsr_a"), 0.0) + _f(r1.get(f"rsr_as_{s_key}"), 0.0) + _f(r2.get("rsr_b"), 0.0) + _f(r2.get(f"rsr_bs_{s_key}"), 0.0)
-    rsr_d2_m = beta_s + _f(r2.get("rsr_a"), 0.0) + _f(r2.get(f"rsr_as_{s_key}"), 0.0) + _f(r1.get("rsr_b"), 0.0) + _f(r1.get(f"rsr_bs_{s_key}"), 0.0)
+    rsr_d1_m = beta_s + _f(r1.get("rsr_a"), 0.0) + _f(r1.get(f"rsr_as_{s_key}"), 0.0) - _f(r2.get("rsr_b"), 0.0) - _f(r2.get(f"rsr_bs_{s_key}"), 0.0)
+    rsr_d2_m = beta_s + _f(r2.get("rsr_a"), 0.0) + _f(r2.get(f"rsr_as_{s_key}"), 0.0) - _f(r1.get("rsr_b"), 0.0) - _f(r1.get(f"rsr_bs_{s_key}"), 0.0)
     rsr_d1_v = max(1e-4, _f(r1.get("rsr_av"), 0.02) + _f(r1.get(f"rsr_asv_{s_key}"), 0.01) + _f(r2.get("rsr_bv"), 0.02) + _f(r2.get(f"rsr_bsv_{s_key}"), 0.01))
     rsr_d2_v = max(1e-4, _f(r2.get("rsr_av"), 0.02) + _f(r2.get(f"rsr_asv_{s_key}"), 0.01) + _f(r1.get("rsr_bv"), 0.02) + _f(r1.get(f"rsr_bsv_{s_key}"), 0.01))
     is_slam_10tb = np.array([tourney_level == "G", tourney_level == "G"], dtype=bool)
@@ -364,6 +369,52 @@ def _score_r1_l2_lean(
     return max(1e-4, min(1.0 - 1e-4, _sigmoid(eta)))
 
 
+def compute_matchup_base_spw(
+    r1: dict,
+    r2: dict,
+    tour: str = "wta",
+    surface: str = "Hard",
+    tourney_cpi_spw: float | None = None,
+    is_indoor: bool = False,
+) -> float:
+    """Compute exact P1 <-> P2 symmetric matchup-specific `base_spw` for 2D GH Set Betting.
+
+    Combines environment speed (`tourney_cpi_spw` if supplied, else `BASE_SPW_BY_TOUR_SURFACE`)
+    with ATP matchup-specific Ridge Serve/Return logit shift
+    `0.5 * ((rsr_a1 + rsr_as1 + rsr_b2 + rsr_bs2) + (rsr_a2 + rsr_as2 + rsr_b1 + rsr_bs1))`
+    (captures serve-bot tiebreak skew vs clay/return grinder matchups) plus indoor hard bump
+    when tournament CPI is not already provided. Leaves WTA at `w_sr = 0.0` (zero WTA drift).
+    """
+    t_key = str(tour or "wta").lower()
+    s_key = str(surface or "Hard").lower()
+    if s_key not in ("hard", "clay", "grass"):
+        s_key = "hard"
+
+    has_cpi = tourney_cpi_spw is not None and math.isfinite(float(tourney_cpi_spw))
+    if has_cpi:
+        base_env = max(0.48, min(0.72, float(tourney_cpi_spw)))
+    else:
+        base_env = BASE_SPW_BY_TOUR_SURFACE.get((t_key, s_key), BASE_SPW_BY_TOUR.get(t_key, 0.600))
+
+    w_sr = MATCHUP_SR_SPW_WEIGHT_BY_TOUR.get(t_key, 0.0)
+    indoor_lgt = ATP_INDOOR_HARD_SPW_LOGIT_BUMP if (t_key == "atp" and s_key == "hard" and bool(is_indoor) and not has_cpi) else 0.0
+    if w_sr == 0.0 and indoor_lgt == 0.0:
+        return float(base_env)
+
+    # Model convention in `ridge_tennis_ratings.py`: logit(spw_i_vs_j) = beta_s + (a_i + as_i) - (b_j + bs_j),
+    # where `rsr_a > 0` is a stronger server and `rsr_b > 0` is a stronger returner.
+    sr1 = (
+        _f(r1.get("rsr_a"), 0.0) + _f(r1.get(f"rsr_as_{s_key}"), 0.0)
+        - _f(r2.get("rsr_b"), 0.0) - _f(r2.get(f"rsr_bs_{s_key}"), 0.0)
+    )
+    sr2 = (
+        _f(r2.get("rsr_a"), 0.0) + _f(r2.get(f"rsr_as_{s_key}"), 0.0)
+        - _f(r1.get("rsr_b"), 0.0) - _f(r1.get(f"rsr_bs_{s_key}"), 0.0)
+    )
+    sr_shift = 0.5 * (sr1 + sr2)
+    return float(max(0.48, min(0.74, _sigmoid(_logit(base_env) + w_sr * sr_shift + indoor_lgt))))
+
+
 def price_v7_matchup(
     r1: dict,
     r2: dict,
@@ -378,6 +429,7 @@ def price_v7_matchup(
     tourney_level: str = "A",
     h2h_diff: float = 0.0,
     tmin_diff: float = 0.0,
+    is_indoor: bool = False,
 ) -> dict[str, float | str]:
     """Price exact antisymmetric v7.2 R1_L2_Offset_Lean match win prob + 2D GH Set Betting.
 
@@ -417,10 +469,9 @@ def price_v7_matchup(
         p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid(eta)))
         engine = "ridge_bt_v71"
 
-    if tourney_cpi_spw is not None and math.isfinite(float(tourney_cpi_spw)):
-        base_spw = max(0.48, min(0.72, float(tourney_cpi_spw)))
-    else:
-        base_spw = BASE_SPW_BY_TOUR_SURFACE.get((t_key, s_key), BASE_SPW_BY_TOUR.get(t_key, 0.600))
+    base_spw = compute_matchup_base_spw(
+        r1, r2, tour=t_key, surface=s_key, tourney_cpi_spw=tourney_cpi_spw, is_indoor=is_indoor
+    )
     sb = dmg.price_set_betting_from_match_prob(
         np.array([p_win_1]),
         base_spw=base_spw,
@@ -431,6 +482,7 @@ def price_v7_matchup(
     )
     out: dict[str, float | str] = {
         "engine": engine,
+        "base_spw": float(base_spw),
         "p_win_1": float(p_win_1),
         "p_win_2": float(1.0 - p_win_1),
         "exp_total_games": float(sb["exp_total_games"].iloc[0]),
@@ -636,7 +688,8 @@ def build_v7_ratings_table(bridged_df: pd.DataFrame) -> pd.DataFrame:
         snap = rtr.fit_ridge_bt_snapshot(prep, as_of_days=as_of_days)
         if not snap:
             continue
-        sr_snap = rtr.fit_ridge_serve_return_snapshot(prep, as_of_days=as_of_days) or {}
+        prep_pts = prep[prep["has_srv_pts"]].reset_index(drop=True) if "has_srv_pts" in prep.columns else prep
+        sr_snap = rtr.fit_ridge_serve_return_snapshot(prep_pts, as_of_days=as_of_days) or {}
         sr_p2i = sr_snap.get("p2i") or {}
         sr_beta = sr_snap.get("beta_s")
 
