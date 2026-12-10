@@ -1,9 +1,15 @@
-# dropshotverse — Next Steps
+# dropshotverse - Next Steps
 
 > Living queue. Sessions update this when they finish work (rule in `C:\dev\CLAUDE.md`).
 > Decision log: [DECISIONS.md](DECISIONS.md) · Vault map: [HOME.md](HOME.md) ·
 > Rolled-off narrative: [backlog/](backlog/)
-> Last updated: **2026-10-25.**
+> Last updated: **2026-12-10.**
+>
+> **Audit update (2026-12-10, D-64):**
+> - **v7 physics-offset head (`R1_v7_Lean`) did NOT clear the 0.002 charter bar:** delta over v6 is `-0.00013` LL (95% CI spans zero) and trails Base on 2026 Betfair (`n = 983`). Verified full-sample gaps (model minus close): Pinnacle `+0.0052` (`n = 23,584`, CI `[+0.0035, +0.0069]`), Betfair 2023-26 `+0.0073` (`n = 5,008`, CI `[+0.0039, +0.0109]`), Betfair 2026 5pp ROI `-2.81%` (`n = 983`, CI `[-15.67%, +10.53%]`).
+> - **Withdrawn claims (do not cite):** Kalman/ITF `-0.0299` and set-betting `-0.01985` are withdrawn until producing scripts are committed in git.
+> - **Frozen holdout:** `model-card.json` now locks `"2027 ATP/WTA season (post-2026-12-10)"` untouched. Re-score `inplay_setbreak_gh` (`prior_strength=150`) and any new candidates on 2027 once only, with per-match predictions saved alongside closing prices.
+> - **Experiment log restored:** `docs/research-experiments-log.md` restored from `c981a2a` with all post-`c981a2a` entries merged; never trim it.
 >
 > **2022-23 backfill FIXED (D-55).** All 5 years (2022-2026) are now usable -
 > the shrink-factor re-estimate (queue item 3) is unblocked.
@@ -38,7 +44,7 @@
 >
 > **Read first if you are cold:**
 > - The market question is CLOSED (D-5, D-6, D-10). Fourteen rounds, a clean
->   2026 forward test, no exploitable edge. Do not reopen it without new data —
+>   2026 forward test, no exploitable edge. Do not reopen it without new data -
 >   [issues/36](../.scratch/dropshot-tennis-engine/issues/36-forward-test-2026.md).
 > - The US Open is OVER (final 2026-09-13). The laptop capture/live-sim tasks
 >   are DISABLED (2026-09-15) - the event no longer needs them. The Cloudflare
@@ -51,14 +57,14 @@
 > - `main` tracks `dev` via PR through #37; local `main` needs a `git fetch`
 >   if it looks stale (it is not behind on GitHub, just unfetched locally).
 
-## Session handover — 2026-09-07
+## Session handover - 2026-09-07
 
 **Shipped to `main`** (five PRs, each reviewed before the PR existed):
 
 | PR | what |
 |---|---|
 | #31 | in-match seeding at POINT-level resolution, behind `--live-score`, off by default |
-| #32 | CI — the in-match suite plus a guard that fails the build if a producer passes `--live-score` |
+| #32 | CI - the in-match suite plus a guard that fails the build if a producer passes `--live-score` |
 | #33 | WTA calendar paging fix, and `rescore_after_final.py` |
 | #35 | daily tennismylife archive, and Wimbledon capture |
 
@@ -74,12 +80,12 @@ Roughly 6.5 hours total, ~1.3 GB, about 944 matches a year.
 
 **Dated, needs nothing from anyone:**
 
-- **2026-09-13** — US Open men's final.
-- **2026-09-14 08:00** — scheduled task `DropshotverseRescoreAfterFinal` runs
+- **2026-09-13** - US Open men's final.
+- **2026-09-14 08:00** - scheduled task `DropshotverseRescoreAfterFinal` runs
   `rescore_after_final.cmd`, settling arm C against arm D on real late rounds.
   Log: `dropshotdata/raw/usopen/rescore.log`.
-- **2026-09-16 12:00** — the 5-minute capture and 30-minute live sim tasks stop.
-- ~~**~2026-09-23** — dispatch `event-forecast.yml` group `1020` for Beijing
+- **2026-09-16 12:00** - the 5-minute capture and 30-minute live sim tasks stop.
+- ~~**~2026-09-23** - dispatch `event-forecast.yml` group `1020` for Beijing
   once the field shows 96 entrants and 32 seeds.~~ **SUPERSEDED 2026-09-15**:
   Pete's call was to dispatch provisional NOW rather than wait - done, and
   it's live and rendering on ITG (see the top banner). The field is still
@@ -94,7 +100,7 @@ Roughly 6.5 hours total, ~1.3 GB, about 944 matches a year.
 
 **Queued, ranked:**
 
-1. **PR #34 is STALE, not mergeable — do not merge as-is (D-52).** Base is
+1. **PR #34 is STALE, not mergeable - do not merge as-is (D-52).** Base is
    `dev` (not `main`), and `dev` has diverged since 2026-09-07: it now shows
    `CONFLICTING`. Worse, the D-46/D-47 `DSV_W3_LAYOFF_FIX` env-var mechanism
    (shipped 2026-09-10, superseding this branch) already solves the layoff
@@ -165,7 +171,7 @@ Roughly 6.5 hours total, ~1.3 GB, about 944 matches a year.
    affected - but do not cite D-18 as settled until this is re-run on a full
    season rather than one event's late rounds.
 
-**Undecided, and why — the serve/return rating.** Branch
+**Undecided, and why - the serve/return rating.** Branch
 `feat/serve-return-ratings`, NOT merged, research-grade.
 
 - The hierarchical model has always carried a per-player serve and return skill.
@@ -176,7 +182,7 @@ Roughly 6.5 hours total, ~1.3 GB, about 944 matches a year.
 - **The K sweep was invalid** (D-40). It scored each K by aggregating pre-match
   ratings across 2022-23 and correlating with performance over that same
   window, so a fast-adapting rating absorbed the outcomes it was judged on.
-  Correlation rose monotonically with K and never turned over — the tell. On
+  Correlation rose monotonically with K and never turned over - the tell. On
   the tape the ordering reverses.
 - **The shrink is free** (D-41), confirmed out of sample by a hash split:
   correlation identical to three decimals, calibration recoverable without
@@ -199,7 +205,7 @@ Roughly 6.5 hours total, ~1.3 GB, about 944 matches a year.
 
 ## Awaiting Pete
 
-1. ~~**Mint the GitHub token for the ITG Worker**~~ — **DONE 2026-09-06 13:41
+1. ~~**Mint the GitHub token for the ITG Worker**~~ - **DONE 2026-09-06 13:41
    UTC** (the gh CLI token, Pete's call). The backup producer is armed: the
    Worker dispatches `live-projection.yml` when R2 is >40 min stale, until
    `TENNIS_LIVE_UNTIL` (2026-09-16T02:00Z). Verified by an API dispatch: green
@@ -209,12 +215,12 @@ Roughly 6.5 hours total, ~1.3 GB, about 944 matches a year.
    the 0.00073 gap is from a burnt holdout, and the 2026 forward test puts the
    honest gap at 0.0247 with 38% accuracy when dissenting.
 3. ~~**Republish the model-inputs Release and commit the 2026-09-09 cutover
-   (D-40 to D-43).**~~ — DONE: Release republished, PR #36 merged 23:02 AEST.
-4. ~~**Flip `DSV_W3_LAYOFF_FIX` before Beijing (D-46).**~~ — **DONE 2026-09-10
+   (D-40 to D-43).**~~ - DONE: Release republished, PR #36 merged 23:02 AEST.
+4. ~~**Flip `DSV_W3_LAYOFF_FIX` before Beijing (D-46).**~~ - **DONE 2026-09-10
    00:05 (D-47)**, with the debutant case (NaN, learned) and the second
    retrain (D-48 keep-all, D-49 rust, D-50). Republish the model-inputs
    Release and PR are in the same session.
-5. ~~**Watch the first scheduled runs on the new bag**~~ — EXPIRED (monday
+5. ~~**Watch the first scheduled runs on the new bag**~~ - EXPIRED (monday
    sweep 2026-10-29): those runs were 2026-09-10, seven weeks ago.
 6. **Rust refinements, only if the comeback slice keeps rewarding it**: weight
    a match by sets or games played, and by whether it was won. D-49.
@@ -231,7 +237,7 @@ Roughly 6.5 hours total, ~1.3 GB, about 944 matches a year.
 
 ## Open queue
 
-1. **[#5](https://github.com/peteowen1/dropshotverse/issues/5)** — publish
+1. **[#5](https://github.com/peteowen1/dropshotverse/issues/5)** - publish
    match-pairing/fixture data so the blog can build a real bracket. No blog
    consumer exists yet.
 2. **Between events: a ratings-led page** (option A). dropshotverse side DONE
@@ -244,41 +250,41 @@ Roughly 6.5 hours total, ~1.3 GB, about 944 matches a year.
    publish any WTA event's pre-draw forecast to `upcoming_predictions.parquet`;
    the blog page for it goes with #660.
    Plan: [plans/between-events-ratings.md](plans/between-events-ratings.md).
-3. ~~**Live sim: five measured fixes**~~ — **DONE 2026-09-06**: 270 s to 68 s
+3. ~~**Live sim: five measured fixes**~~ - **DONE 2026-09-06**: 270 s to 68 s
    steady state (127 s on a cold snapshot cache), every function verified
    identical on the live inputs and the seeded end-to-end output compared.
    Left on the table: the prepare-cache bypass (~20 s) and `hm.p_match` in
    the pairwise loop. [issues/40](../.scratch/dropshot-tennis-engine/issues/40-live-sim-profile-and-redundancy.md).
-4. ~~**Cull `scripts/`**~~ — **DONE 2026-09-06**: 32 superseded scripts to
+4. ~~**Cull `scripts/`**~~ - **DONE 2026-09-06**: 32 superseded scripts to
    `scripts/archive/` (77 to 45 files), 26 unreferenced artefacts deleted
    (55 MB). `_common.py` deferred to the paths-relative change. Ticket 40.
-5. ~~**Make the scripts' paths relative**~~ — **DONE for the live path
+5. ~~**Make the scripts' paths relative**~~ - **DONE for the live path
    2026-09-06**: `scripts/_common.py` carries `DD`/`SCRATCH`/`BLOG`/`RAW`
    resolved from the file's location; 14 live-path modules use it; the
    workflow runs on `ubuntu-latest` with no junction. Still hard-coded: ~20
    research scripts in `scripts/` and most of `tune_scratch/`. Convert them
    when touched, not as a project.
-6. ~~**The surface rating is not a self-correcting rating.**~~ — **TESTED AND
+6. ~~**The surface rating is not a self-correcting rating.**~~ - **TESTED AND
    SHIPPED 2026-09-09 (D-42)**: `p_s` is now the default. On the 2022-23 tune
    window the retrained XGBoost is +0.0012 log-loss WORSE (paired t +1.7): the
    old column was a surface residual and that was signal. Pete chose the
    correct rating anyway. Revisit only as "both columns", never as a swap back.
-7. ~~**[#1](https://github.com/peteowen1/dropshotverse/issues/1) — hier tail
-   bug, downgraded (D-12).**~~ — **ANSWERED 2026-09-09 (D-41)**: the surface
+7. ~~**[#1](https://github.com/peteowen1/dropshotverse/issues/1) - hier tail
+   bug, downgraded (D-12).**~~ - **ANSWERED 2026-09-09 (D-41)**: the surface
    offset was absorbing half of every match's form; fixed with
    `DSV_SURF_RW_SCALE=0.0`. Standalone point model 0.745 -> 0.698; through
    XGBoost, aggregate unchanged, tail rows better. Issue #1 can close on this.
-8. ~~**[#2](https://github.com/peteowen1/dropshotverse/issues/2)** — the WTA
+8. ~~**[#2](https://github.com/peteowen1/dropshotverse/issues/2)** - the WTA
    public live-scores API. Its in-play fields have never been observed
-   populating.~~ — **ANSWERED 2026-11-17 (D-61)**: `Serve`, `PointA`/`PointB`
+   populating.~~ - **ANSWERED 2026-11-17 (D-61)**: `Serve`, `PointA`/`PointB`
    populate for a `P` match; the feed can roll back, so pick the newest
    `LastUpdated`. Tiebreak points and non-`P` states still unseen. Nothing is
    built on it yet.
-9. ~~**`DropshotverseUSOpenCapture` exits 1 intermittently.**~~ — **FIXED
+9. ~~**`DropshotverseUSOpenCapture` exits 1 intermittently.**~~ - **FIXED
    2026-09-06**: a `ConnectionResetError` mid-read escaped `fetch()`'s retry
    (it is an `OSError`, not a `URLError`) and killed the sweep. Now retried.
 
-10. **[#45](https://github.com/peteowen1/dropshotverse/issues/45)** — same
+10. **[#45](https://github.com/peteowen1/dropshotverse/issues/45)** - same
     player, different ids across the published files. Root cause was the TML
     bridge minting a synthetic id on any name spelling difference; fixed in
     `bridge_tennismylife.py` (looser keys, ambiguous ones dropped), which the
@@ -300,35 +306,35 @@ Roughly 6.5 hours total, ~1.3 GB, about 944 matches a year.
 > EXPIRED (monday sweep 2026-11-23): the two 2026-09-13 US Open items below are ten weeks past. Whether the
 > post-final rebuild of `usopen_2026_points.parquet` was run was not checked; if arm D still matters, re-date it.
 
-- **2026-09-13, after the final** — rebuild `usopen_2026_points.parquet`
+- **2026-09-13, after the final** - rebuild `usopen_2026_points.parquet`
   (`python build_point_table.py`) and re-run `screen_inmatch_seeded.py` then
   `screen_inmatch_recalibrated.py`. That is the late-round validation arm D
   needs before it ships, and it cannot be done earlier because the matches
   have not been played.
-- **2026-09-13** — US Open men's final. `live-projection.yml` has no expiry.
+- **2026-09-13** - US Open men's final. `live-projection.yml` has no expiry.
   The laptop tasks run to **2026-09-16 12:00 local** (2026-09-15 22:00 New
   York); the point capture still depends on the laptop.
-- ~~**2026-09-23** — dispatch `event-forecast.yml` with group `1020` for the
+- ~~**2026-09-23** - dispatch `event-forecast.yml` with group `1020` for the
   China Open (Beijing, starts 2026-09-30) once the field shows 96 entrants
   and 32 seeds. On 09-07 it was 76 of 96 and 0 seeded, and the pipeline
   correctly refuses a partial field without `allow_partial`.
   **A dry run on 09-07 found it could not have run at all**: the calendar
   fetch took one page of 100, so a full-year window ended on 2 March and
   Beijing (30 September) did not exist as far as the simulator was concerned.
-  Fixed — it pages now, 523 tournaments over 6 pages, and refuses a calendar
+  Fixed - it pages now, 523 tournaments over 6 pages, and refuses a calendar
   shorter than the endpoint's own `totalElements`. Re-verified end to end on
   `dev`: Beijing resolves, 76/76 entrants at 100%, and it stops at the field
   guard as intended. **Dispatch with `--ref` matching where the fix lives**;
   `gh workflow run` defaults to the default branch, which cost one confusing
   failure here.~~ *Moot 2026-10-25: the China Open started 2026-09-30; see
   Awaiting Pete 7.*
-- **2026-09-14 08:00** — scheduled task `DropshotverseRescoreAfterFinal` runs
+- **2026-09-14 08:00** - scheduled task `DropshotverseRescoreAfterFinal` runs
   `rescore_after_final.cmd` once: rebuild the point table, re-run both in-match
   arms, print the late-round comparison beside the numbers on record. Log at
   `dropshotdata/raw/usopen/rescore.log`. Run early it reports that the later
   rounds are missing and stops. This is what settles C versus D on more than
   7 matches.
-- **After the final** — `event_status = complete` lets the site render a
+- **After the final** - `event_status = complete` lets the site render a
   result; the freshness alarm downgrades stale-while-complete to a note.
 
 ## Recently landed (2026-09-06)
@@ -372,7 +378,7 @@ them given 0.9% in a match he won (F2). Verified independently here.
 
 Still open from those reviews, in the order they are worth doing:
 
-1. ~~**F4 — head-to-head trained on all levels, served tour-level only.**~~
+1. ~~**F4 - head-to-head trained on all levels, served tour-level only.**~~
    **SIZED AND FIXED 2026-09-07.** The mismatch was real and confirmed in the
    shipped trainer (`train_best_model.py:153` counts from the unfiltered
    parquet, 70.3% of whose rows are non-tour). Its effect on what gets
@@ -382,7 +388,7 @@ Still open from those reviews, in the order they are worth doing:
    probability moving more than **0.002**. Serve now matches training; treat
    it as a correctness fix and do not expect it in any metric.
    Measurement: `tune_scratch/screen_h2h_train_serve_skew.py`.
-2. ~~**F5 — published players carrying the default age 24.0.**~~ **FIXED
+2. ~~**F5 - published players carrying the default age 24.0.**~~ **FIXED
    2026-09-07, and the count was wrong.** Only **8** of the 12 rows sitting at
    exactly 24.0 were the default; the other 4 (Cazaux, Samuel, Parry,
    Fernandez) were real ages of 23.7 to 23.96 carried forward and rounded to
@@ -392,7 +398,7 @@ Still open from those reviews, in the order they are worth doing:
    saw a missing age and serving NaN would be the same train/serve mismatch as
    F4. The age table is still frozen-archive only (max 2026-05-25); carrying
    age from the bridge is the fuller fix and is not done.
-3. ~~**W2 — no repeatable out-of-time measurement left.**~~ **BUILT
+3. ~~**W2 - no repeatable out-of-time measurement left.**~~ **BUILT
    2026-09-07.** `docs/plans/validation-charter.md` (locked before running) and
    `tune_scratch/walk_forward_yearly.py`: expanding walk-forward, train
    1995..Y-1, score Y, for Y in 2019-2025, on market-joined rows, with the
@@ -403,7 +409,7 @@ Still open from those reviews, in the order they are worth doing:
    matters: 2022-2025 were used to select this config, so only 2019-2021 are
    clean for it. Run a candidate with
    `python walk_forward_yearly.py --label X --drop feature`.
-4. ~~**W1 — condition on the bookmaker price.**~~ **MEASURED AND REJECTED
+4. ~~**W1 - condition on the bookmaker price.**~~ **MEASURED AND REJECTED
    2026-09-07 (D-15).** Pete: no bookmaker odds in the model at all. Prices
    stay a benchmark only. Do not reopen on size; size was not the objection.
    The measurement is kept and is worth knowing: blending
@@ -489,16 +495,16 @@ Still open from those reviews, in the order they are worth doing:
 
 ## Known and NOT chased
 
-- **Config D forward test** — would turn the +0.0247 upper bound into the
+- **Config D forward test** - would turn the +0.0247 upper bound into the
   shipped model's exact gap. Skipped: three measurements agree, and a model
   right 38% of the time when it dissents has no edge worth sizing.
-- **Published-copy fallback in the WTA event merge** — with no local table file,
+- **Published-copy fallback in the WTA event merge** - with no local table file,
   `simulate_wta_event.py` merges into the copy on R2. A read that fails with
   anything but a 404 raises, so a flaky read fails the dispatch red and writes
   nothing. A 404 counts as "no table yet" (`_is_missing`), so a missing public
   copy starts the merge from empty, and the next upload holds only the new event.
   Not chased: retrying the read, or reading from another source.
-- **Seed threshold for smaller draws** — `expected_seeds` asks for 8 seeds in a
+- **Seed threshold for smaller draws** - `expected_seeds` asks for 8 seeds in a
   draw of 32 or fewer, 16 up to 64, and 32 above; `complete` needs no TBD slots
   and at least that many seeds. Not chased: whether those numbers match each
   tour's seeding rules for draws under 65 entrants. No check of that was made.

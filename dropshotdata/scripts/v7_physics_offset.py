@@ -1,14 +1,17 @@
 """Production Antisymmetric L2 Physics-Offset Residual Head for Dropshotverse v7.
 
-Implements the validated `R1_L2_Offset_Lean` model (`eval_v7_tennis_physics_offset.py`,
-`2020-2026`, `n = 23,584` Pinnacle / `n = 346` 2026 Betfair Closing):
+Implements the `R1_L2_Offset_Lean` model (`eval_v7_tennis_physics_offset.py`,
+`2020-2026`, `n = 23,584` Pinnacle / `n = 5,008` 2023-26 Betfair Closing):
   - Guarantees exact orientation antisymmetry: `P(A, B) + P(B, A) == 1.0` (zero intercept).
   - Trains strictly on outcome labels (ZERO market inputs!) as a small L2-regularised
     logistic offset on top of base model logits (`L_v6`, `L_m3`) using orthogonal
     fatigue, surface-transition, and 0-day Ridge rating differentials.
-  - Lifted 7-yr Pinnacle ROI (`max_odds <= 8.0`, `>= 5pp`) from `+1.46%` to `+2.21%`
-    (`+191.6u`) and delivered positive post-commission ROI at every threshold on 2026
-    Betfair Exchange Closing (`+0.65%` at 2pp, `+0.13%` at 3pp, `+2.05%` at 5pp).
+  - Verified full-sample closing-line log-loss gaps (model minus market, lower is better):
+      * Pinnacle 2020-26 (`n = 23,584`): `0.58838` vs `0.58322`, gap `+0.0052` (95% CI `[+0.0035, +0.0069]`).
+      * Betfair 2023-26 (`n = 5,008`): `0.58956` vs `0.58225`, gap `+0.0073` (95% CI `[+0.0039, +0.0109]`).
+      * Betfair 2026 full sample (`n = 983`, 5pp lean, 332 bets): ROI `-2.81%` (95% CI `[-15.67%, +10.53%]`).
+  - Note: head delta over `M1_v6_Round1_Ens` (`-0.00013` LL, 95% CI spans zero) did not
+    clear the repo charter's 0.002 mean-gain bar; see `docs/DECISIONS.md` (D-64).
 """
 from __future__ import annotations
 

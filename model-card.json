@@ -3,13 +3,15 @@
   "domain": "Tennis",
   "champion_version": "R1_v7_Lean (2D GH Physics + Weekly Online-Laplace Ridge BT + Antisymmetric L2 Residual + Challenger Serve Priors)",
   "market_free": true,
-  "primary_metric": "7-Yr Pinnacle LL 0.58838 (+2.21% capped ROI, +191.6u); Full-Year 2026 TML H2 OOS LL 0.63868 (-0.00675; Rank>100 -0.00815 / -20% gap)",
-  "market_benchmark": "Pinnacle 7-Yr (n=23,584) & Betfair 2026 Full-Year (n=2,101)",
-  "last_validated_date": "2026-12-04",
-  "frozen_holdout": null,
+  "primary_metric": "Pinnacle 2020-26 (n=23,584): LL 0.58838 vs 0.58322 (gap +0.0052, 95% CI [+0.0035, +0.0069]); Betfair 2023-26 (n=5,008): LL 0.58956 vs 0.58225 (gap +0.0073, 95% CI [+0.0039, +0.0109]); Betfair 2026 (n=983, 5pp): ROI -2.81% (95% CI [-15.67%, +10.53%])",
+  "market_benchmark": "Pinnacle Closing 2020-26 (n=23,584; 2026 has 148 rows) & Betfair Closing 2023-26 (n=5,008; 2026 n=983)",
+  "market_status": "MARKET BETTER (paired 95% CI of model minus close is strictly > 0 on both Pinnacle and Betfair)",
+  "last_validated_date": "2026-12-10",
+  "frozen_holdout": "2027 ATP/WTA season (post-2026-12-10)",
   "experiment_log": "docs/research-experiments-log.md",
   "known_weaknesses": [
-    "WTA 125 / ITF rising players >rank 100 (ATP Challenger serve priors cut 20% of gap)",
+    "v7 physics-offset head delta over v6 (-0.00013 LL, CI spans zero) did not clear the 0.002 charter bar and trails Base on 2026 Betfair (n=983)",
+    "WTA 125 / ITF rising players >rank 100 (ATP Challenger serve priors only cover ATP)",
     "Grass (+0.0070) & Bo5 Slams (+0.0071)"
   ]
 }

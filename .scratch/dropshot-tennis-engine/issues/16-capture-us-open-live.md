@@ -31,7 +31,7 @@ Unregister-ScheduledTask -TaskName DropshotverseUSOpenCapture -Confirm:$false
 
 ### Still to do on this ticket
 
-- **Verify the Hawk-Eye fields on a men's or women's SINGLES match** once the main draw starts. `ServeWidth`, `ServeDepth`, `ReturnDepth`, `KickHeight` and `DistanceRun` were all empty in the doubles sample. If they populate for singles on tracked show courts, that is shot-level data for free.
+- **Verify the Hawk-Eye fields on a men's or women's SINGLES match** once the main draw starts.  (Run `tune_scratch/check_hawkeye_fields.py`; see ticket 41.) `ServeWidth`, `ServeDepth`, `ReturnDepth`, `KickHeight` and `DistanceRun` were all empty in the doubles sample. If they populate for singles on tracked show courts, that is shot-level data for free.
 - **Check whether the feed's `atp*`/`wta*` player ids map to the archive's ids** — could remove most of ticket 07a's crosswalk work.
 - **Check Wimbledon's equivalent for past years** — same IBM architecture reportedly serves historical tournaments off-season, which would mean recoverable point data for past Slams.
 - **Write a coverage log** of matches captured versus played.
