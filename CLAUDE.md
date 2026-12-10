@@ -15,21 +15,24 @@ session that changes state.
   checkout, including the Linux Actions runner. About 20 research scripts
   under `scripts/` and most of `tune_scratch/` still hard-code
   `C:\dev\dropshotverse\...`; use `_common` in anything new.
-- Data and models are not in git. Two GitHub Releases carry them:
-  `sackmann-archive` (raw CSVs) and `model-inputs-2026-09` (Elo replays and
-  the shipped model). `dropshotdata/docs/README.md` says how to fetch them.
+- Data and models are not in git. Three GitHub Releases carry them:
+  `sackmann-archive` (raw CSVs), `model-inputs-2026-09` (Elo replays and
+  the shipped model) and `tennismylife-archive` (daily source snapshot).
+  `dropshotdata/docs/README.md` says how to fetch them.
 
 ## What runs where
 
 | What | Where | Cadence |
 |---|---|---|
-| Live US Open projection to R2, backup producer | `.github/workflows/live-projection.yml`, dispatched by the ITG Worker when R2 is >40 min stale | on demand |
-| Freshness alarm on the public R2 copy | `.github/workflows/check-freshness.yml` | hourly |
-| Same projection from the laptop (primary through the 2026-09-13 final) | task `DropshotverseUSOpenLiveSim` runs `dropshotdata/scripts/refresh_usopen_live.cmd` | every 30 min to 2026-09-16 |
-| Point-by-point capture | task `DropshotverseUSOpenCapture` runs `dropshotdata/scripts/capture_usopen.py once` | every 5 min to 2026-09-16 |
+| Daily ratings refresh: rebuilds `ratings.parquet` and the v7 files (`v7_ratings.parquet`, `v7_tourney_cpi.parquet`) and uploads them to R2 `tennis/` | `.github/workflows/ratings-refresh.yml` | daily, cron `0 6 * * *` (06:00 UTC) |
+| Snapshot of the current tennismylife season to the `tennismylife-archive` Release | `.github/workflows/archive-tennismylife.yml` | daily, cron `20 5 * * *` (05:20 UTC) |
+| Freshness alarm on the public R2 copy | `.github/workflows/check-freshness.yml` | hourly, cron `17 * * * *` |
+| WTA event forecast upserted to `tennis/upcoming_predictions.parquet` | `.github/workflows/event-forecast.yml` | on dispatch, by hand |
+| Live US Open projection (no schedule trigger; the ITG Worker dispatched it) | `.github/workflows/live-projection.yml` | idle: the US Open ended 2026-09-13 and the Worker dispatch expired 2026-09-16 |
 
-Logs for the laptop tasks: `dropshotdata/raw/usopen/*.log`. Times in the
-capture log are UTC.
+The two laptop US Open tasks (`DropshotverseUSOpenLiveSim`,
+`DropshotverseUSOpenCapture`) were disabled 2026-09-15. See `docs/HOME.md`
+"What is live" (D-13, D-14).
 
 ## Key scripts (`dropshotdata/scripts/`)
 
