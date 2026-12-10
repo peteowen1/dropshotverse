@@ -65,6 +65,31 @@ FAST_DELTA_WEIGHT_BY_TOUR = {"atp": 2.87, "wta": 2.61}
 SURF_COL = {"hard": "ridge_bt_hard", "clay": "ridge_bt_clay", "grass": "ridge_bt_grass"}
 SURF_IDX = {"hard": 0, "clay": 1, "grass": 2}
 
+WTA_CHALL_QUALI_LEVELS = frozenset({"C", "I", "G", "P", "PM", "W"})
+CHALLENGER_TOURNEY_LEVELS = frozenset({"C", "CH", "CHALL", "CHALLENGER"})
+
+# Strictly causal Online Adaptive Kalman hyperparameters (verified in exp_c:
+# WTA 125+Quali -0.0425 LL, p=4.1e-7; closes ATP & WTA lower-tier coverage gap).
+KALMAN_Q_DAY = 0.00055
+KALMAN_Q_MATCH = 0.008
+KALMAN_P0 = 0.65
+KALMAN_PRIOR_BY_TIER = {"tour": 0.40, "lower": -0.25, "futures": -0.95}
+
+# Exp A Challenger-only causal fatigue/layoff/retirement logit adjustment
+# (calibrated strictly on Tune < 2025-07-01; zero effect on Main Tour where p=0.34).
+CHALL_FATIGUE_BETAS = {
+    "log_days": -0.0178,
+    "matches_7d": -0.0104,
+    "prev_retired": -0.1351,
+}
+CHALL_FATIGUE_MAX_SHIFT = 0.35
+FATIGUE_ROUND_ORDER: dict[str, int] = {
+    "Q1": 1, "Q2": 2, "Q3": 3, "Q4": 4, "Q5": 5,
+    "ER": 6, "RR": 8,
+    "R128": 10, "R64": 20, "R32": 30, "R16": 40,
+    "QF": 50, "SF": 60, "BR": 65, "F": 70,
+}
+
 _BUNDLE_CACHE: dict[str, Any] | None = None
 _BUNDLE_CHECKED = False
 
@@ -415,6 +440,57 @@ def compute_matchup_base_spw(
     return float(max(0.48, min(0.74, _sigmoid(_logit(base_env) + w_sr * sr_shift + indoor_lgt))))
 
 
+def compute_challenger_fatigue_logit_shift(
+    r1: dict,
+    r2: dict,
+    tourney_level: str = "A",
+    match_date: str | pd.Timestamp | None = None,
+) -> float:
+    """Apply Tune-calibrated Exp A Challenger-only causal fatigue/layoff/retirement logit shift.
+
+    Zero effect on Main Tour (tourney_level not in CHALLENGER_TOURNEY_LEVELS), where Exp A
+    holdout lift was null (p=0.34). Guaranteed antisymmetric under P1 <-> P2 swap.
+    """
+    if str(tourney_level or "").strip().upper() not in CHALLENGER_TOURNEY_LEVELS:
+        return 0.0
+
+    m_ts = pd.to_datetime(match_date, errors="coerce") if match_date is not None else pd.NaT
+    if pd.notna(m_ts) and getattr(m_ts, "tzinfo", None) is not None:
+        m_ts = m_ts.tz_localize(None)
+
+    def _extract(r: dict) -> tuple[float, float, float]:
+        asof = pd.to_datetime(r.get("ratings_as_of"), errors="coerce")
+        if pd.notna(asof) and getattr(asof, "tzinfo", None) is not None:
+            asof = asof.tz_localize(None)
+        dt = max(0.0, float((m_ts - asof).days)) if (pd.notna(m_ts) and pd.notna(asof)) else 0.0
+
+        raw_d = _f(r.get("days_since_last"), float("nan"))
+        if math.isfinite(raw_d):
+            d_last = min(365.0, max(0.0, raw_d) + dt)
+        else:
+            lm = pd.to_datetime(r.get("last_match_date"), errors="coerce")
+            if pd.notna(lm) and getattr(lm, "tzinfo", None) is not None:
+                lm = lm.tz_localize(None)
+            if pd.notna(lm) and pd.notna(m_ts):
+                d_last = min(365.0, max(0.0, float((m_ts - lm).days)))
+            else:
+                d_last = 21.0
+
+        m7_raw = max(0.0, _f(r.get("matches_7d"), 0.0))
+        m7 = 0.0 if dt > 7.0 else m7_raw
+        prev_ret = 1.0 if _f(r.get("prev_retired"), 0.0) >= 0.5 else 0.0
+        return d_last, m7, prev_ret
+
+    d1, m1, ret1 = _extract(r1)
+    d2, m2, ret2 = _extract(r2)
+    shift = (
+        CHALL_FATIGUE_BETAS["log_days"] * (math.log1p(d1) - math.log1p(d2))
+        + CHALL_FATIGUE_BETAS["matches_7d"] * (m1 - m2)
+        + CHALL_FATIGUE_BETAS["prev_retired"] * (ret1 - ret2)
+    )
+    return float(max(-CHALL_FATIGUE_MAX_SHIFT, min(CHALL_FATIGUE_MAX_SHIFT, shift)))
+
+
 def price_v7_matchup(
     r1: dict,
     r2: dict,
@@ -469,6 +545,12 @@ def price_v7_matchup(
         p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid(eta)))
         engine = "ridge_bt_v71"
 
+    chall_fatigue_shift = compute_challenger_fatigue_logit_shift(
+        r1, r2, tourney_level=tourney_level, match_date=match_date
+    )
+    if chall_fatigue_shift != 0.0:
+        p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid(_logit(p_win_1) + chall_fatigue_shift)))
+
     base_spw = compute_matchup_base_spw(
         r1, r2, tour=t_key, surface=s_key, tourney_cpi_spw=tourney_cpi_spw, is_indoor=is_indoor
     )
@@ -487,6 +569,7 @@ def price_v7_matchup(
         "base_spw": float(base_spw),
         "p_win_1": float(p_win_1),
         "p_win_2": float(1.0 - p_win_1),
+        "challenger_fatigue_logit_shift": float(chall_fatigue_shift),
         "exp_total_games": float(sb["exp_total_games"].iloc[0]),
         "p_tiebreak_match": float(sb["p_tiebreak_match"].iloc[0]),
     }
@@ -662,8 +745,177 @@ def _load_rich_player_states(as_of_by_tour: dict[str, pd.Timestamp]) -> dict[str
     return states
 
 
-def build_v7_ratings_table(bridged_df: pd.DataFrame) -> pd.DataFrame:
-    """Fit latest-date Two-Horizon Ridge BT + Ridge Serve/Return + Rich R1_L2_Offset_Lean Player State."""
+def _compute_online_kalman_states(
+    tour_df: pd.DataFrame,
+    as_of_days: int,
+    min_year: int = 2018,
+) -> dict[str, dict[str, float]]:
+    """Run strictly causal Online Adaptive Kalman filter (overall + surface) for one tour.
+
+    Matches the OOS-verified layoff-adaptive EKF-Kalman recursion from
+    `eval_kalman_and_itf_futures_oos.py` / `exp_c_wta_itf_kalman_export_audit.py`.
+    Returns per-player state projected forward to `as_of_days`.
+    """
+    sub = tour_df[tour_df["date"] >= pd.Timestamp(f"{min_year}-01-01")].copy()
+    if sub.empty:
+        return {}
+    if "round" in sub.columns:
+        sub["_ro"] = (
+            sub["round"].fillna("").astype(str).str.strip().str.upper()
+            .map(FATIGUE_ROUND_ORDER).fillna(35).astype(int)
+        )
+    else:
+        sub["_ro"] = 35
+    sub = sub.sort_values(["date", "_ro"], kind="mergesort")
+
+    dts = (sub["date"] - pd.Timestamp("1970-01-01")).dt.days.values.astype(np.int32)
+    wu = sub["winner_uid"].values
+    lu = sub["loser_uid"].values
+    surfs = sub["surface"].fillna("Hard").astype(str).str.lower().map(
+        lambda s: "clay" if "clay" in s else ("grass" if "grass" in s else "hard")
+    ).values
+    lf = sub["level_file"].fillna("lower").astype(str).str.lower().values if "level_file" in sub.columns else np.full(len(sub), "lower")
+
+    kal_mu: dict[str, float] = {}
+    kal_p: dict[str, float] = {}
+    kal_d: dict[str, int] = {}
+    kal_smu: dict[tuple[str, str], float] = {}
+
+    for i in range(len(sub)):
+        w, l, s, d = wu[i], lu[i], surfs[i], int(dts[i])
+        tier = "tour" if lf[i] == "tour" else ("lower" if lf[i] in ("lower", "qual_chall") else "futures")
+        prior = KALMAN_PRIOR_BY_TIER[tier]
+
+        if w in kal_mu:
+            mw = kal_mu[w]
+            pw = min(1.20, kal_p[w] + KALMAN_Q_DAY * max(0, d - kal_d[w])) + KALMAN_Q_MATCH
+        else:
+            mw = prior
+            pw = KALMAN_P0
+        if l in kal_mu:
+            ml = kal_mu[l]
+            pl = min(1.20, kal_p[l] + KALMAN_Q_DAY * max(0, d - kal_d[l])) + KALMAN_Q_MATCH
+        else:
+            ml = prior
+            pl = KALMAN_P0
+
+        sw = kal_smu.get((w, s), 0.0)
+        sl = kal_smu.get((l, s), 0.0)
+        eta = (mw - ml) + 0.35 * (sw - sl)
+        v_tot = pw + pl
+        atten = 1.0 / math.sqrt(1.0 + (math.pi / 8.0) * v_tot)
+        pk = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, eta * atten))))
+
+        info = max(0.05, pk * (1.0 - pk))
+        denom = 1.0 + v_tot * info
+        err = 1.0 - pk
+        kal_mu[w] = mw + (pw / denom) * err
+        kal_mu[l] = ml - (pl / denom) * err
+        kal_p[w] = max(0.015, pw * (1.0 - (pw * info) / denom))
+        kal_p[l] = max(0.015, pl * (1.0 - (pl * info) / denom))
+        kal_d[w] = d
+        kal_d[l] = d
+        kal_smu[(w, s)] = 0.96 * sw + 0.12 * err
+        kal_smu[(l, s)] = 0.96 * sl - 0.12 * err
+
+    out: dict[str, dict[str, float]] = {}
+    for uid, mu in kal_mu.items():
+        p_asof = min(1.20, kal_p[uid] + KALMAN_Q_DAY * max(0, int(as_of_days) - kal_d[uid]))
+        out[uid] = {
+            "kal_mu": round(float(mu), 4),
+            "kal_var": round(float(p_asof), 5),
+            "kal_surf_hard": round(float(kal_smu.get((uid, "hard"), 0.0)), 4),
+            "kal_surf_clay": round(float(kal_smu.get((uid, "clay"), 0.0)), 4),
+            "kal_surf_grass": round(float(kal_smu.get((uid, "grass"), 0.0)), 4),
+        }
+    return out
+
+
+def _compute_causal_fatigue_states(
+    raw_df: pd.DataFrame,
+    as_of_by_tour: dict[str, pd.Timestamp],
+) -> dict[str, dict[str, float | int]]:
+    """Extract strictly causal Exp A fatigue/layoff/retirement snapshot per player.
+
+    Reads raw matches INCLUDING retirements and walkovers (which `hm.prepare()` drops)
+    so `prev_retired` captures real injury-retirement carryover into the next match.
+    """
+    if raw_df is None or raw_df.empty:
+        return {}
+    df = raw_df.copy()
+    if "date" in df.columns:
+        df["_dt"] = pd.to_datetime(df["date"], errors="coerce")
+    elif "tourney_date" in df.columns:
+        df["_dt"] = pd.to_datetime(df["tourney_date"].astype(str).str.slice(0, 8), format="%Y%m%d", errors="coerce")
+    else:
+        return {}
+    df = df.dropna(subset=["_dt"]).copy()
+    if df.empty:
+        return {}
+
+    if "winner_uid" not in df.columns or "loser_uid" not in df.columns:
+        if not {"tour", "winner_id", "loser_id"}.issubset(df.columns):
+            return {}
+        t_ser = df["tour"].astype(str).str.lower()
+        df["winner_uid"] = t_ser + ":" + df["winner_id"].astype(str).str.replace(r"\.0$", "", regex=True)
+        df["loser_uid"] = t_ser + ":" + df["loser_id"].astype(str).str.replace(r"\.0$", "", regex=True)
+        df = df[~df["winner_uid"].str.contains("nan|<NA>|None", case=False, na=True)]
+        df = df[~df["loser_uid"].str.contains("nan|<NA>|None", case=False, na=True)]
+
+    if "round" in df.columns:
+        df["_ro"] = (
+            df["round"].fillna("").astype(str).str.strip().str.upper()
+            .map(FATIGUE_ROUND_ORDER).fillna(35).astype(int)
+        )
+    else:
+        df["_ro"] = 35
+
+    states: dict[str, dict[str, float | int]] = {}
+    for tour, asof_ts in as_of_by_tour.items():
+        cut = asof_ts - pd.Timedelta(days=400)
+        sub = df[(df["tour"].astype(str).str.lower() == tour) & (df["_dt"] >= cut) & (df["_dt"] <= asof_ts)].copy()
+        if sub.empty:
+            continue
+        sub = sub.sort_values(["_dt", "_ro"], kind="mergesort")
+        asof_days = int((asof_ts - pd.Timestamp("1970-01-01")).days)
+        dts = (sub["_dt"] - pd.Timestamp("1970-01-01")).dt.days.values.astype(np.int32)
+        wu = sub["winner_uid"].values
+        lu = sub["loser_uid"].values
+        scores = sub["score"].fillna("").astype(str).str.upper().values if "score" in sub.columns else np.full(len(sub), "")
+
+        last_d: dict[str, int] = {}
+        prev_ret: dict[str, int] = {}
+        m7_cnt: dict[str, int] = {}
+
+        for i in range(len(sub)):
+            d = int(dts[i])
+            w, l = wu[i], lu[i]
+            s_up = scores[i]
+            is_wo = ("W/O" in s_up) or ("DEF" in s_up) or ("UNP" in s_up) or ("WALKOVER" in s_up)
+            is_ret = ("RET" in s_up) or ("ABD" in s_up)
+            gap = asof_days - d
+            if not is_wo and 0 <= gap <= 7:
+                m7_cnt[w] = m7_cnt.get(w, 0) + 1
+                m7_cnt[l] = m7_cnt.get(l, 0) + 1
+            last_d[w] = d
+            last_d[l] = d
+            prev_ret[w] = 0
+            prev_ret[l] = 1 if (is_ret or is_wo) else 0
+
+        for uid, ld in last_d.items():
+            states[uid] = {
+                "days_since_last": round(min(365.0, float(max(0, asof_days - ld))), 1),
+                "matches_7d": int(m7_cnt.get(uid, 0)),
+                "prev_retired": int(prev_ret.get(uid, 0)),
+            }
+    return states
+
+
+def build_v7_ratings_table(
+    bridged_df: pd.DataFrame,
+    raw_matches: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Fit latest-date Two-Horizon Ridge BT + Ridge Serve/Return + Online Kalman + Exp A Fatigue + Rich State."""
     updated_at = datetime.now(timezone.utc).isoformat()
     hand_map, age_ref = _load_player_bio_maps()
     nm_w = bridged_df[["date", "winner_uid", "winner_name"]].rename(columns={"winner_uid": "uid", "winner_name": "name"})
@@ -677,6 +929,10 @@ def build_v7_ratings_table(bridged_df: pd.DataFrame) -> pd.DataFrame:
         if not sub_t.empty:
             as_of_by_tour[tour] = pd.Timestamp(sub_t["date"].max())
     rich_states = _load_rich_player_states(as_of_by_tour)
+    fatigue_states = _compute_causal_fatigue_states(
+        raw_matches if raw_matches is not None else bridged_df,
+        as_of_by_tour,
+    )
 
     rows = []
     for tour in ("atp", "wta"):
@@ -687,6 +943,7 @@ def build_v7_ratings_table(bridged_df: pd.DataFrame) -> pd.DataFrame:
         as_of_days = int(prep["days"].max())
         as_of_ts = pd.Timestamp(sub["date"].max())
         as_of_dt = as_of_ts.strftime("%Y-%m-%d")
+        kal_states = _compute_online_kalman_states(sub, as_of_days=as_of_days, min_year=2018)
         snap = rtr.fit_ridge_bt_snapshot(prep, as_of_days=as_of_days)
         if not snap:
             continue
@@ -713,6 +970,8 @@ def build_v7_ratings_table(bridged_df: pd.DataFrame) -> pd.DataFrame:
             ar = age_ref.get(uid)
             p_age = round(ar[0] + max(0.0, (as_of_ts - ar[1]).days / 365.25), 2) if ar is not None else None
             rs = rich_states.get(uid) or {}
+            ks = kal_states.get(uid) or {}
+            fs = fatigue_states.get(uid) or {}
             si = sr_p2i.get(uid)
             rec_out: dict[str, Any] = {
                 "player_id": uid,
@@ -731,6 +990,16 @@ def build_v7_ratings_table(bridged_df: pd.DataFrame) -> pd.DataFrame:
                 "ridge_bt_surf_var_grass": round(float(sv_v[2, idx]), 5),
                 "eff_matches": round(float(em[idx]), 2),
                 "base_spw": base_spw,
+                # Strictly causal Online Adaptive Kalman ratings (incl. ATP & WTA ITF coverage)
+                "kal_mu": float(ks.get("kal_mu", 0.0)),
+                "kal_var": float(ks.get("kal_var", KALMAN_P0)),
+                "kal_surf_hard": float(ks.get("kal_surf_hard", 0.0)),
+                "kal_surf_clay": float(ks.get("kal_surf_clay", 0.0)),
+                "kal_surf_grass": float(ks.get("kal_surf_grass", 0.0)),
+                # Exp A strictly causal fatigue/layoff/retirement state
+                "days_since_last": float(fs.get("days_since_last", 21.0)),
+                "matches_7d": int(fs.get("matches_7d", 0)),
+                "prev_retired": int(fs.get("prev_retired", 0)),
                 # Rich R1_L2_Offset_Lean player state
                 "elo_overall": rs.get("elo_overall"),
                 "elo_hard": rs.get("elo_hard", rs.get("elo_overall")),
@@ -865,6 +1134,56 @@ def _load_atp_futures_matches(min_year: int = 2019) -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True)
 
 
+def _load_wta_itf_matches(min_year: int = 2019) -> pd.DataFrame:
+    """Load local Sackmann WTA Quali/125/ITF CSVs (`wta_matches_qual_itf_*.csv`) when present.
+
+    Guarded by directory existence so offline CI runs without raw archives never fail.
+    Tags WTA 125 ('C') and Tour Qualifiers ('I','G','P','PM','W') as `level_file='lower'`
+    and all WTA ITF Futures levels ('10'..'100') as `level_file='futures'`.
+    """
+    cols = [
+        "tourney_date", "tourney_level", "surface", "score", "best_of", "round",
+        "winner_id", "loser_id", "winner_name", "loser_name",
+        "w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon",
+    ]
+    wta_dir = DD / "raw" / "github" / "wta"
+    if not wta_dir.exists():
+        return pd.DataFrame(columns=cols + ["tour", "level_file"])
+    frames = []
+    for fp in sorted(wta_dir.glob("wta_matches_qual_itf_[0-9]*.csv")):
+        stem_yr = fp.stem.rsplit("_", 1)[-1]
+        if not (stem_yr.isdigit() and int(stem_yr) >= min_year):
+            continue
+        try:
+            d = pd.read_csv(fp, low_memory=False)
+        except Exception:
+            continue
+        if d.empty:
+            continue
+        for c in cols:
+            if c not in d.columns:
+                d[c] = np.nan
+        lv = d["tourney_level"].fillna("").astype(str).str.strip().str.upper()
+        d["tour"] = "wta"
+        d["level_file"] = np.where(lv.isin(WTA_CHALL_QUALI_LEVELS), "lower", "futures")
+        frames.append(d[cols + ["tour", "level_file"]])
+    if not frames:
+        return pd.DataFrame(columns=cols + ["tour", "level_file"])
+    return pd.concat(frames, ignore_index=True)
+
+
+def _normalize_wta_itf_tiers(df: pd.DataFrame) -> pd.DataFrame:
+    """Re-tag WTA ITF rows loaded as `level_file='lower'` to `level_file='futures'`."""
+    if df.empty or "tour" not in df.columns or "level_file" not in df.columns or "tourney_level" not in df.columns:
+        return df
+    out = df.copy()
+    lv = out["tourney_level"].fillna("").astype(str).str.strip().str.upper()
+    is_wta_itf = (out["tour"].astype(str).str.lower() == "wta") & (out["level_file"].astype(str).str.lower() == "lower") & (~lv.isin(WTA_CHALL_QUALI_LEVELS))
+    if bool(is_wta_itf.any()):
+        out.loc[is_wta_itf, "level_file"] = "futures"
+    return out
+
+
 def main() -> None:
     t0 = time.time()
     print("=== Building Dropshotverse v7.2 R1_L2_Offset_Lean Ratings (ATP + WTA) ===", flush=True)
@@ -873,20 +1192,35 @@ def main() -> None:
     except Exception as exc:
         print(f"  WARN: tennismylife bridge fetch unavailable ({exc}); using local cached archive", flush=True)
         bridged_raw = hm.load_matches()
+    bridged_raw = _normalize_wta_itf_tiers(bridged_raw)
+    has_wta_fut = bool(
+        "tour" in bridged_raw.columns
+        and "level_file" in bridged_raw.columns
+        and ((bridged_raw["tour"].astype(str).str.lower() == "wta") & (bridged_raw["level_file"].astype(str).str.lower() == "futures")).any()
+    )
+    if not has_wta_fut:
+        wta_itf = _load_wta_itf_matches(min_year=2019)
+        if not wta_itf.empty:
+            print(f"  Appended {len(wta_itf):,} WTA Quali/125/ITF rows (2019+) for lower-tier coverage", flush=True)
+            bridged_raw = pd.concat([bridged_raw, wta_itf], ignore_index=True)
     atp_fut = _load_atp_futures_matches(min_year=2019)
     if not atp_fut.empty:
         print(f"  Appended {len(atp_fut):,} ATP ITF Futures rows (2019+) for lower-tier coverage", flush=True)
         bridged_raw = pd.concat([bridged_raw, atp_fut], ignore_index=True)
     bridged_df, _ = hm.prepare(bridged_raw)
-    v7_df = build_v7_ratings_table(bridged_df)
+    v7_df = build_v7_ratings_table(bridged_df, raw_matches=bridged_raw)
 
     for tour in ("atp", "wta"):
         sub = v7_df[v7_df["tour"] == tour]
         if len(sub) < 150:
             raise SystemExit(f"v7_ratings anchor FAIL: {tour} only has {len(sub)} rows")
         elo_cov = sub["elo_overall"].notna().mean()
-        print(f"  [{tour.upper()}] {len(sub):,} active players (as of {sub['ratings_as_of'].iloc[0]}, Elo cov={100*elo_cov:.1f}%). Top 5:")
-        print(sub[["player_name", "ridge_bt_overall", "elo_overall", "set_elo", "eff_matches"]].head(5).to_string(index=False))
+        kal_nan = int(sub["kal_mu"].isna().sum() + sub["kal_var"].isna().sum())
+        fat_nan = int(sub["days_since_last"].isna().sum() + sub["matches_7d"].isna().sum() + sub["prev_retired"].isna().sum())
+        if kal_nan > 0 or fat_nan > 0:
+            raise SystemExit(f"v7_ratings NaN FAIL: {tour} kal_nan={kal_nan}, fat_nan={fat_nan}")
+        print(f"  [{tour.upper()}] {len(sub):,} active players (as of {sub['ratings_as_of'].iloc[0]}, Elo cov={100*elo_cov:.1f}%, kal_nan=0, fat_nan=0). Top 5:")
+        print(sub[["player_name", "ridge_bt_overall", "kal_mu", "kal_var", "elo_overall", "days_since_last", "matches_7d", "prev_retired"]].head(5).to_string(index=False))
 
     BLOG_DIR.mkdir(parents=True, exist_ok=True)
     v7_df.to_parquet(OUT_PATH, index=False)

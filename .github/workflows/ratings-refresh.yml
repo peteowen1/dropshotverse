@@ -118,9 +118,14 @@ jobs:
           for t in ("atp", "wta"):
               print(t, d[d.tour == t].nlargest(5, "bt_rating")[["player_name", "elo_overall", "bt_rating"]].to_string(index=False))
           v7 = pd.read_parquet("dropshotdata/blog/v7_ratings.parquet")
-          req = {"ridge_bt_overall", "elo_overall", "rsr_a", "set_elo"}
+          req = {
+              "ridge_bt_overall", "elo_overall", "rsr_a", "set_elo",
+              "kal_mu", "kal_var", "days_since_last", "matches_7d", "prev_retired",
+          }
           missing = req - set(v7.columns)
-          assert not missing, f"v7_ratings.parquet missing v7.2 R1-Lean columns: {missing}"
+          assert not missing, f"v7_ratings.parquet missing v7.2 columns: {missing}"
+          for col in ("kal_mu", "kal_var", "days_since_last", "matches_7d", "prev_retired"):
+              assert v7[col].notna().all(), f"v7_ratings.parquet has NaNs in {col}"
           print(f"v7_ratings.parquet verified: {v7.shape} (Elo cov={100*v7['elo_overall'].notna().mean():.1f}%)")
           EOF
 
