@@ -350,7 +350,8 @@ def prepare_ridge_archive(arc: pd.DataFrame) -> pd.DataFrame:
     is_tour = (lf == "tour")
     is_slam = is_tour & (tl == "G")
     is_m1000 = is_tour & np.isin(tl, ["M", "PM", "P", "1000"])
-    is_chall = (lf == "qual_chall")
+    # hierarchical_model.load_matches() tags qual_chall / qual_itf files as "lower"
+    is_chall = np.isin(lf, ["qual_chall", "lower"])
 
     tier_w = np.where(is_slam, 1.60,
              np.where(is_m1000, 1.25,

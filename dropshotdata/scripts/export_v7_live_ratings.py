@@ -475,7 +475,9 @@ def price_v7_matchup(
     sb = dmg.price_set_betting_from_match_prob(
         np.array([p_win_1]),
         base_spw=base_spw,
-        epistemic_var=float(min(0.25, var1 + var2)),
+        # Calibrated per-point serve/return epistemic variance (0.04); do not pass
+        # match-level ridge_bt_var sums which over-inflate straight-sets skew.
+        epistemic_var=0.04,
         best_of=int(best_of),
         sigma_form=sigma_form,
         rho_form=rho_form,
@@ -826,6 +828,43 @@ def build_tourney_cpi_table(prior_matches: float = 40.0) -> pd.DataFrame:
     ).sort_values(["tour", "n_matches"], ascending=[True, False]).reset_index(drop=True)
 
 
+def _load_atp_futures_matches(min_year: int = 2019) -> pd.DataFrame:
+    """Load local Sackmann ATP ITF Futures CSVs (`atp_matches_futures_*.csv`) when present.
+
+    Guarded by directory existence so offline CI runs without raw archives never fail.
+    Tagged with `level_file='futures'` so `ridge_tennis_ratings.prepare_ridge_archive`
+    applies the lower ITF tier weight (0.30) and prior (-0.90).
+    """
+    cols = [
+        "tourney_date", "tourney_level", "surface", "score", "best_of", "round",
+        "winner_id", "loser_id", "winner_name", "loser_name",
+        "w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon",
+    ]
+    fut_dir = DD / "raw" / "github" / "atp"
+    if not fut_dir.exists():
+        return pd.DataFrame(columns=cols + ["tour", "level_file"])
+    frames = []
+    for fp in sorted(fut_dir.glob("atp_matches_futures_[0-9]*.csv")):
+        stem_yr = fp.stem.rsplit("_", 1)[-1]
+        if not (stem_yr.isdigit() and int(stem_yr) >= min_year):
+            continue
+        try:
+            d = pd.read_csv(fp, low_memory=False)
+        except Exception:
+            continue
+        if d.empty:
+            continue
+        for c in cols:
+            if c not in d.columns:
+                d[c] = np.nan
+        d["tour"] = "atp"
+        d["level_file"] = "futures"
+        frames.append(d[cols + ["tour", "level_file"]])
+    if not frames:
+        return pd.DataFrame(columns=cols + ["tour", "level_file"])
+    return pd.concat(frames, ignore_index=True)
+
+
 def main() -> None:
     t0 = time.time()
     print("=== Building Dropshotverse v7.2 R1_L2_Offset_Lean Ratings (ATP + WTA) ===", flush=True)
@@ -834,6 +873,10 @@ def main() -> None:
     except Exception as exc:
         print(f"  WARN: tennismylife bridge fetch unavailable ({exc}); using local cached archive", flush=True)
         bridged_raw = hm.load_matches()
+    atp_fut = _load_atp_futures_matches(min_year=2019)
+    if not atp_fut.empty:
+        print(f"  Appended {len(atp_fut):,} ATP ITF Futures rows (2019+) for lower-tier coverage", flush=True)
+        bridged_raw = pd.concat([bridged_raw, atp_fut], ignore_index=True)
     bridged_df, _ = hm.prepare(bridged_raw)
     v7_df = build_v7_ratings_table(bridged_df)
 
