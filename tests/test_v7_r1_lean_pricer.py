@@ -116,3 +116,44 @@ def test_atp_servebot_matchup_base_spw_tiebreak_skew_and_symmetry() -> None:
     w_grds = ev7.compute_matchup_base_spw(grd1, grd2, tour="wta", surface="Hard")
     assert abs(w_bots - ev7.BASE_SPW_BY_TOUR_SURFACE[("wta", "hard")]) < 1e-12
     assert abs(w_grds - ev7.BASE_SPW_BY_TOUR_SURFACE[("wta", "hard")]) < 1e-12
+
+
+def test_price_v7_matchup_uses_calibrated_epistemic_var_004(monkeypatch) -> None:
+    captured: list[float] = []
+    orig = ev7.dmg.price_set_betting_from_match_prob
+
+    def _spy(*args, **kwargs):
+        captured.append(float(kwargs["epistemic_var"]))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(ev7.dmg, "price_set_betting_from_match_prob", _spy)
+    # High ridge_bt_var players previously inflated epistemic_var to min(0.25, var1+var2) = 0.25
+    p1 = {"ridge_bt_overall": 0.40, "ridge_bt_hard": 0.0, "ridge_bt_var": 0.18}
+    p2 = {"ridge_bt_overall": 0.40, "ridge_bt_hard": 0.0, "ridge_bt_var": 0.16}
+    ev7.price_v7_matchup(p1, p2, tour="atp", surface="Hard", best_of=3)
+    assert captured == [0.04]
+
+
+def test_ridge_prepare_archive_maps_lower_and_qual_chall_to_challenger_tier() -> None:
+    import pandas as pd
+    import ridge_tennis_ratings as rtr
+
+    arc = pd.DataFrame({
+        "date": pd.to_datetime(["2026-01-10", "2026-01-11", "2026-01-12", "2026-01-13"]),
+        "surface": ["Hard", "Hard", "Hard", "Hard"],
+        "level_file": ["tour", "qual_chall", "lower", "futures"],
+        "tourney_level": ["A", "C", "C", "S"],
+        "best_of": [3, 3, 3, 3],
+        "winner_uid": ["atp:1", "atp:1", "atp:1", "atp:1"],
+        "loser_uid": ["atp:2", "atp:2", "atp:2", "atp:2"],
+    })
+    prep = rtr.prepare_ridge_archive(arc)
+    assert list(prep["tier_w"]) == [1.0, 0.55, 0.55, 0.30]
+    assert list(prep["tier_mu"]) == [0.20, -0.35, -0.35, -0.90]
+
+
+def test_load_atp_futures_matches_handles_missing_dir(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(ev7, "DD", tmp_path / "nonexistent_dd")
+    df = ev7._load_atp_futures_matches(min_year=2019)
+    assert df.empty
+    assert "level_file" in df.columns and "tour" in df.columns
