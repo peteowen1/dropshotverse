@@ -157,3 +157,103 @@ def test_load_atp_futures_matches_handles_missing_dir(tmp_path, monkeypatch) -> 
     df = ev7._load_atp_futures_matches(min_year=2019)
     assert df.empty
     assert "level_file" in df.columns and "tour" in df.columns
+
+
+def test_load_wta_itf_matches_handles_missing_dir_and_tags_tiers(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(ev7, "DD", tmp_path / "nonexistent_dd")
+    df_empty = ev7._load_wta_itf_matches(min_year=2019)
+    assert df_empty.empty
+    assert "level_file" in df_empty.columns and "tour" in df_empty.columns
+
+    # Synthetic WTA qual_itf CSV verifying WTA 125 ('C') / Quali ('I') -> 'lower' and ITF ('25','60') -> 'futures'
+    wta_dir = tmp_path / "dd" / "raw" / "github" / "wta"
+    wta_dir.mkdir(parents=True)
+    csv_path = wta_dir / "wta_matches_qual_itf_2025.csv"
+    csv_path.write_text(
+        "tourney_date,tourney_level,surface,score,best_of,round,winner_id,loser_id,winner_name,loser_name\n"
+        "20250501,C,Clay,6-4 6-3,3,R32,201,202,Alice,Beth\n"
+        "20250502,I,Hard,6-2 6-1,3,Q1,201,203,Alice,Cara\n"
+        "20250503,25,Clay,7-5 6-4,3,R16,202,203,Beth,Cara\n"
+        "20250504,60,Hard,6-3 6-4,3,QF,201,203,Alice,Cara\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ev7, "DD", tmp_path / "dd")
+    df = ev7._load_wta_itf_matches(min_year=2019)
+    assert len(df) == 4
+    assert list(df["tour"]) == ["wta", "wta", "wta", "wta"]
+    assert list(df["level_file"]) == ["lower", "lower", "futures", "futures"]
+
+
+def test_kalman_and_causal_fatigue_columns_in_v7_ratings_table(tmp_path, monkeypatch) -> None:
+    import pandas as pd
+
+    monkeypatch.setattr(ev7, "DD", tmp_path / "empty_dd")
+    monkeypatch.setattr(ev7, "SCRATCH_DIR", tmp_path / "empty_scratch")
+
+    raw = pd.DataFrame({
+        "tour": ["atp", "atp", "atp", "wta", "wta"],
+        "tourney_date": ["20260501", "20260505", "20260508", "20260502", "20260507"],
+        "date": pd.to_datetime(["2026-05-01", "2026-05-05", "2026-05-08", "2026-05-02", "2026-05-07"]),
+        "surface": ["Hard", "Hard", "Clay", "Clay", "Clay"],
+        "level_file": ["lower", "lower", "futures", "lower", "futures"],
+        "tourney_level": ["C", "C", "S", "C", "25"],
+        "best_of": [3, 3, 3, 3, 3],
+        "round": ["R32", "R16", "R32", "R32", "R16"],
+        "score": ["6-4 6-3", "6-2 3-1 RET", "6-4 6-4", "6-1 6-2", "7-5 6-4"],
+        "winner_id": [101, 101, 102, 201, 202],
+        "loser_id": [102, 103, 104, 202, 203],
+        "winner_uid": ["atp:101", "atp:101", "atp:102", "wta:201", "wta:202"],
+        "loser_uid": ["atp:102", "atp:103", "atp:104", "wta:202", "wta:203"],
+        "winner_name": ["P1", "P1", "P2", "W1", "W2"],
+        "loser_name": ["P2", "P3", "P4", "W2", "W3"],
+    })
+    # Completed matches (simulating hm.prepare dropping RET)
+    completed = raw[~raw["score"].str.contains("RET")].reset_index(drop=True)
+    tbl = ev7.build_v7_ratings_table(completed, raw_matches=raw)
+
+    for col in ("kal_mu", "kal_var", "kal_surf_hard", "kal_surf_clay", "kal_surf_grass", "days_since_last", "matches_7d", "prev_retired"):
+        assert col in tbl.columns
+        assert tbl[col].notna().all(), f"NaN detected in {col}"
+
+    # Verify Kalman uncertainty stays in valid bounds and winner outranks loser
+    p1 = tbl.set_index("player_id").loc["atp:101"]
+    p2 = tbl.set_index("player_id").loc["atp:102"]
+    assert 0.015 <= p1["kal_var"] <= 1.20
+    assert p1["kal_mu"] > p2["kal_mu"]
+    # Verify fatigue/retirement state captured from raw_matches (atp:103 retired on May 5; atp:101 played 2 matches in 7d)
+    assert int(p1["matches_7d"]) == 2
+    assert int(p1["prev_retired"]) == 0
+    assert float(p2["days_since_last"]) == 0.0
+
+
+def test_challenger_fatigue_adjustment_and_main_tour_noop() -> None:
+    fresh = {
+        "ridge_bt_overall": 0.30,
+        "ridge_bt_hard": 0.0,
+        "ridge_bt_var": 0.03,
+        "days_since_last": 2.0,
+        "matches_7d": 1,
+        "prev_retired": 0,
+    }
+    retired_rusty = {
+        "ridge_bt_overall": 0.30,
+        "ridge_bt_hard": 0.0,
+        "ridge_bt_var": 0.03,
+        "days_since_last": 45.0,
+        "matches_7d": 5,
+        "prev_retired": 1,
+    }
+
+    # Challenger ('C'): fresh player gets positive edge over rusty/tired/previously-retired player, exact antisymmetry
+    c_ab = ev7.price_v7_matchup(fresh, retired_rusty, tour="atp", surface="Hard", best_of=3, tourney_level="C")
+    c_ba = ev7.price_v7_matchup(retired_rusty, fresh, tour="atp", surface="Hard", best_of=3, tourney_level="C")
+    assert c_ab["challenger_fatigue_logit_shift"] > 0.15
+    assert c_ab["p_win_1"] > 0.53
+    assert abs(c_ab["p_win_1"] + c_ba["p_win_1"] - 1.0) < 1e-12
+    assert abs(c_ab["challenger_fatigue_logit_shift"] + c_ba["challenger_fatigue_logit_shift"]) < 1e-12
+
+    # Main Tour ('A', 'M', 'G', 'I'): guaranteed exact no-op (zero shift, p_win_1 == 0.50)
+    for lvl in ("A", "M", "G", "I"):
+        m_ab = ev7.price_v7_matchup(fresh, retired_rusty, tour="atp", surface="Hard", best_of=3, tourney_level=lvl)
+        assert m_ab["challenger_fatigue_logit_shift"] == 0.0
+        assert abs(m_ab["p_win_1"] - 0.5) < 1e-12
