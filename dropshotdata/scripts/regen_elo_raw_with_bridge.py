@@ -21,7 +21,7 @@ from pathlib import Path
 import pandas as pd
 
 import elo_raw_ratings_for_xgb as erx
-from bridge_tennismylife import build_bridge, log
+from bridge_tennismylife import load_matches_with_bridge, log
 
 import _common
 SCRATCH = _common.SCRATCH
@@ -37,12 +37,8 @@ def main() -> None:
             shutil.copy(OUT_PATH, backup)
             log(f"backed up pre-bridge parquet -> {backup}")
 
-    log("loading archive...")
-    raw = erx.load_matches()
-    bridges = [build_bridge(tour) for tour in ("atp", "wta")]
-    combined_raw = pd.concat([raw, *bridges], ignore_index=True)
-    log(f"combined: {len(raw):,} archive rows + {sum(len(b) for b in bridges):,} bridge rows "
-        f"= {len(combined_raw):,}")
+    log("loading frozen archive (<= 2025) + live 2026+ feeds (TML + WTA API)...")
+    combined_raw = load_matches_with_bridge(erx)
 
     df = erx.prepare(combined_raw)
     log(f"prepared: {len(df):,} rows kept, date range {df['date'].min().date()} -> {df['date'].max().date()}")

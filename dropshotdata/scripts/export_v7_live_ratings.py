@@ -655,47 +655,98 @@ def price_v7_matchup(
 
 
 def _load_player_bio_maps() -> tuple[dict[str, str], dict[str, tuple[float, pd.Timestamp]]]:
-    """Extract latest known player hand ('R'/'L') and (age, ref_date) from local Sackmann CSVs."""
-    raw_dir = DD / "raw" / "github"
-    if not raw_dir.exists():
-        return {}, {}
+    """Extract latest known player hand ('R'/'L') and (age, ref_date) from frozen Sackmann (<=2025) + live TML (2026+)."""
     hand_map: dict[str, str] = {}
     age_ref: dict[str, tuple[float, pd.Timestamp]] = {}
-    for tour in ("atp", "wta"):
-        t_dir = raw_dir / tour
-        search_dir = t_dir if t_dir.exists() else raw_dir
-        files = sorted(search_dir.glob(f"{tour}_matches_*202*.csv")) + sorted(search_dir.glob(f"{tour}_matches_202*.csv"))
-        files = list(dict.fromkeys(files))
-        for fp in files:
+
+    raw_dir = DD / "raw" / "github"
+    if raw_dir.exists():
+        for tour in ("atp", "wta"):
+            t_dir = raw_dir / tour
+            search_dir = t_dir if t_dir.exists() else raw_dir
+            files = sorted(search_dir.glob(f"{tour}_matches_*202*.csv")) + sorted(search_dir.glob(f"{tour}_matches_202*.csv"))
+            files = list(dict.fromkeys(files))
+            for fp in files:
+                stem_yr = fp.stem.rsplit("_", 1)[-1]
+                if stem_yr.isdigit() and int(stem_yr) >= bridge.FIRST_TML_SEASON:
+                    continue  # Sackmann is strictly frozen historical archive (<= 2025)
+                try:
+                    d = pd.read_csv(
+                        fp,
+                        usecols=lambda c: c in {"tourney_date", "winner_id", "loser_id", "winner_hand", "loser_hand", "winner_age", "loser_age"},
+                        low_memory=False,
+                    )
+                except Exception:
+                    continue
+                if d.empty or "tourney_date" not in d.columns:
+                    continue
+                dts = pd.to_datetime(d["tourney_date"].astype(str).str.slice(0, 8), format="%Y%m%d", errors="coerce")
+                for role in ("winner", "loser"):
+                    idc = f"{role}_id"
+                    if idc not in d.columns:
+                        continue
+                    uids = tour + ":" + d[idc].astype(str).str.replace(r"\.0$", "", regex=True)
+                    hc = f"{role}_hand"
+                    if hc in d.columns:
+                        for u, h in zip(uids, d[hc]):
+                            if isinstance(h, str) and h in ("R", "L"):
+                                hand_map[u] = h
+                    ac = f"{role}_age"
+                    if ac in d.columns:
+                        ages = pd.to_numeric(d[ac], errors="coerce")
+                        for u, ag, dt in zip(uids, ages, dts):
+                            if pd.notna(ag) and pd.notna(dt) and 13.0 <= float(ag) <= 55.0:
+                                prev = age_ref.get(u)
+                                if prev is None or dt >= prev[1]:
+                                    age_ref[u] = (float(ag), dt)
+
+    # Layer live 2026+ TennisMyLife CSVs (ATP Main/Challenger/Quali + WTA Main) for fresh hands & ages
+    tml_dir = DD / "raw" / "tml"
+    if tml_dir.exists():
+        id_maps: dict[str, tuple[dict[str, int], dict[str, int]]] = {}
+        for fp in sorted(tml_dir.glob("tml_*.csv")):
+            tour = "wta" if fp.name.startswith("tml_wta") else "atp"
             try:
                 d = pd.read_csv(
                     fp,
-                    usecols=lambda c: c in {"tourney_date", "winner_id", "loser_id", "winner_hand", "loser_hand", "winner_age", "loser_age"},
+                    usecols=lambda c: c in {"tourney_date", "winner_name", "loser_name", "winner_hand", "loser_hand", "winner_age", "loser_age"},
                     low_memory=False,
                 )
             except Exception:
                 continue
             if d.empty or "tourney_date" not in d.columns:
                 continue
+            if tour not in id_maps:
+                id_maps[tour] = (bridge.build_name_to_id(tour), bridge.build_loose_name_to_id(tour))
+            n2i, loose = id_maps[tour]
             dts = pd.to_datetime(d["tourney_date"].astype(str).str.slice(0, 8), format="%Y%m%d", errors="coerce")
             for role in ("winner", "loser"):
-                idc = f"{role}_id"
-                if idc not in d.columns:
+                nc = f"{role}_name"
+                if nc not in d.columns:
                     continue
-                uids = tour + ":" + d[idc].astype(str).str.replace(r"\.0$", "", regex=True)
+                resolved_uids = []
+                for nm in d[nc]:
+                    key = bridge.norm(nm)
+                    pid = n2i.get(key)
+                    if pid is None:
+                        pid = next((loose[k] for k in bridge.loose_keys(nm) if k in loose), None)
+                    if pid is None:
+                        pid = bridge.synthetic_id(key)
+                    resolved_uids.append(f"{tour}:{pid}")
                 hc = f"{role}_hand"
                 if hc in d.columns:
-                    for u, h in zip(uids, d[hc]):
+                    for u, h in zip(resolved_uids, d[hc]):
                         if isinstance(h, str) and h in ("R", "L"):
                             hand_map[u] = h
                 ac = f"{role}_age"
                 if ac in d.columns:
                     ages = pd.to_numeric(d[ac], errors="coerce")
-                    for u, ag, dt in zip(uids, ages, dts):
+                    for u, ag, dt in zip(resolved_uids, ages, dts):
                         if pd.notna(ag) and pd.notna(dt) and 13.0 <= float(ag) <= 55.0:
                             prev = age_ref.get(u)
                             if prev is None or dt >= prev[1]:
                                 age_ref[u] = (float(ag), dt)
+
     return hand_map, age_ref
 
 
@@ -974,11 +1025,13 @@ def _compute_causal_fatigue_states(
             prev_3s[l] = 1 if is_dec else 0
 
         for uid, ld in last_d.items():
+            last_dt_str = (pd.Timestamp("1970-01-01") + pd.Timedelta(days=int(ld))).strftime("%Y-%m-%d")
             states[uid] = {
                 "days_since_last": round(min(365.0, float(max(0, asof_days - ld))), 1),
                 "matches_7d": int(m7_cnt.get(uid, 0)),
                 "prev_retired": int(prev_ret.get(uid, 0)),
                 "prev_match_3set": int(prev_3s.get(uid, 0)),
+                "last_match_date": last_dt_str,
             }
     return states
 
@@ -990,6 +1043,19 @@ def build_v7_ratings_table(
     """Fit latest-date Two-Horizon Ridge BT + Ridge Serve/Return + Online Kalman + Exp A Fatigue + Rich State."""
     updated_at = datetime.now(timezone.utc).isoformat()
     hand_map, age_ref = _load_player_bio_maps()
+    freshness_src = raw_matches if raw_matches is not None else bridged_df
+    freshness = bridge.compute_feed_freshness(freshness_src)
+    data_freshness_json = json.dumps(
+        {
+            "archive_cutoff": freshness["archive_cutoff"],
+            "atp_tour": freshness["max_dates"].get("atp_tour"),
+            "atp_lower": freshness["max_dates"].get("atp_lower"),
+            "wta_tour": freshness["max_dates"].get("wta_tour"),
+            "wta_lower": freshness["max_dates"].get("wta_lower"),
+            "sources": "tml+wta_api(2026+),sackmann(<=2025)",
+        },
+        separators=(",", ":"),
+    )
     nm_w = bridged_df[["date", "winner_uid", "winner_name"]].rename(columns={"winner_uid": "uid", "winner_name": "name"})
     nm_l = bridged_df[["date", "loser_uid", "loser_name"]].rename(columns={"loser_uid": "uid", "loser_name": "name"})
     nm_all = pd.concat([nm_w, nm_l], ignore_index=True).sort_values("date")
@@ -1081,7 +1147,10 @@ def build_v7_ratings_table(
                 "set_elo": rs.get("set_elo"),
                 "game_elo": rs.get("game_elo"),
                 "n_prior": rs.get("n_prior"),
-                "last_match_date": rs.get("last_match_date"),
+                "last_match_date": max(
+                    [d for d in (rs.get("last_match_date"), fs.get("last_match_date")) if isinstance(d, str)],
+                    default=None,
+                ),
                 "recent_load_tau21": round(float(rs.get("recent_load_tau21", 0.0)), 3),
                 "serve_form": rs.get("serve_form"),
                 "return_form": rs.get("return_form"),
@@ -1113,6 +1182,7 @@ def build_v7_ratings_table(
                 "rsr_bsv_grass": round(float(sr_snap["b_s_var"][2, si]), 5) if si is not None else 0.02,
                 "model_version": "v7.2_r1_lean",
                 "ratings_as_of": as_of_dt,
+                "data_freshness": data_freshness_json,
                 "updated_at": updated_at,
             }
             rows.append(rec_out)
@@ -1122,35 +1192,57 @@ def build_v7_ratings_table(
 
 
 def build_tourney_cpi_table(prior_matches: float = 40.0) -> pd.DataFrame:
-    """Build empirical tournament court-speed (SPW CPI proxy) table from local Sackmann CSVs."""
-    raw_dir = DD / "raw" / "github"
-    if not raw_dir.exists():
-        return pd.DataFrame(columns=["tour", "tourney_name", "surface", "n_matches", "cpi_spw_eb", "cpi_spw_delta"])
+    """Build empirical tournament court-speed (SPW CPI proxy) table from frozen Sackmann (2015-2025) + live TML (2026+)."""
     parts = []
-    for tour in ("atp", "wta"):
-        t_dir = raw_dir / tour
-        search_dir = t_dir if t_dir.exists() else raw_dir
-        for fp in sorted(search_dir.glob(f"{tour}_matches_20*.csv")):
-            stem_yr = fp.stem.rsplit("_", 1)[-1]
-            if not (stem_yr.isdigit() and int(stem_yr) >= 2015):
-                continue
-            try:
-                d = pd.read_csv(
-                    fp,
-                    usecols=lambda c: c in {"tourney_name", "surface", "w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon"},
-                    low_memory=False,
-                )
-            except Exception:
-                continue
-            if d.empty or "w_svpt" not in d.columns:
-                continue
-            for col in ("w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon"):
-                d[col] = pd.to_numeric(d.get(col), errors="coerce")
-            tot_pt = d["w_svpt"] + d["l_svpt"]
-            tot_w = d["w_1stWon"] + d["w_2ndWon"] + d["l_1stWon"] + d["l_2ndWon"]
-            d["m_spw"] = np.where(tot_pt >= 40, tot_w / tot_pt, np.nan)
-            d["tour"] = tour
-            parts.append(d[["tour", "tourney_name", "surface", "m_spw"]].dropna())
+    raw_dir = DD / "raw" / "github"
+    if raw_dir.exists():
+        for tour in ("atp", "wta"):
+            t_dir = raw_dir / tour
+            search_dir = t_dir if t_dir.exists() else raw_dir
+            for fp in sorted(search_dir.glob(f"{tour}_matches_20*.csv")):
+                stem_yr = fp.stem.rsplit("_", 1)[-1]
+                if not (stem_yr.isdigit() and 2015 <= int(stem_yr) < bridge.FIRST_TML_SEASON):
+                    continue
+                try:
+                    d = pd.read_csv(
+                        fp,
+                        usecols=lambda c: c in {"tourney_name", "surface", "w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon"},
+                        low_memory=False,
+                    )
+                except Exception:
+                    continue
+                if d.empty or "w_svpt" not in d.columns:
+                    continue
+                for col in ("w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon"):
+                    d[col] = pd.to_numeric(d.get(col), errors="coerce")
+                tot_pt = d["w_svpt"] + d["l_svpt"]
+                tot_w = d["w_1stWon"] + d["w_2ndWon"] + d["l_1stWon"] + d["l_2ndWon"]
+                d["m_spw"] = np.where(tot_pt >= 40, tot_w / tot_pt, np.nan)
+                d["tour"] = tour
+                parts.append(d[["tour", "tourney_name", "surface", "m_spw"]].dropna())
+
+    tml_dir = DD / "raw" / "tml"
+    if tml_dir.exists():
+        for tour, pat in (("atp", "tml_atp_20*.csv"), ("wta", "tml_wta_20*.csv")):
+            for fp in sorted(tml_dir.glob(pat)):
+                try:
+                    d = pd.read_csv(
+                        fp,
+                        usecols=lambda c: c in {"tourney_name", "surface", "w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon"},
+                        low_memory=False,
+                    )
+                except Exception:
+                    continue
+                if d.empty or "w_svpt" not in d.columns:
+                    continue
+                for col in ("w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon"):
+                    d[col] = pd.to_numeric(d.get(col), errors="coerce")
+                tot_pt = d["w_svpt"] + d["l_svpt"]
+                tot_w = d["w_1stWon"] + d["w_2ndWon"] + d["l_1stWon"] + d["l_2ndWon"]
+                d["m_spw"] = np.where(tot_pt >= 40, tot_w / tot_pt, np.nan)
+                d["tour"] = tour
+                parts.append(d[["tour", "tourney_name", "surface", "m_spw"]].dropna())
+
     if not parts:
         return pd.DataFrame(columns=["tour", "tourney_name", "surface", "n_matches", "cpi_spw_eb", "cpi_spw_delta"])
     df = pd.concat(parts, ignore_index=True)
@@ -1170,8 +1262,8 @@ def build_tourney_cpi_table(prior_matches: float = 40.0) -> pd.DataFrame:
     ).sort_values(["tour", "n_matches"], ascending=[True, False]).reset_index(drop=True)
 
 
-def _load_atp_futures_matches(min_year: int = 2019) -> pd.DataFrame:
-    """Load local Sackmann ATP ITF Futures CSVs (`atp_matches_futures_*.csv`) when present.
+def _load_atp_futures_matches(min_year: int = 2019, max_year: int = 2025) -> pd.DataFrame:
+    """Load frozen historical Sackmann ATP ITF Futures CSVs (`atp_matches_futures_*.csv`, <= 2025).
 
     Guarded by directory existence so offline CI runs without raw archives never fail.
     Tagged with `level_file='futures'` so `ridge_tennis_ratings.prepare_ridge_archive`
@@ -1188,7 +1280,7 @@ def _load_atp_futures_matches(min_year: int = 2019) -> pd.DataFrame:
     frames = []
     for fp in sorted(fut_dir.glob("atp_matches_futures_[0-9]*.csv")):
         stem_yr = fp.stem.rsplit("_", 1)[-1]
-        if not (stem_yr.isdigit() and int(stem_yr) >= min_year):
+        if not (stem_yr.isdigit() and min_year <= int(stem_yr) <= max_year):
             continue
         try:
             d = pd.read_csv(fp, low_memory=False)
@@ -1207,8 +1299,8 @@ def _load_atp_futures_matches(min_year: int = 2019) -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True)
 
 
-def _load_wta_itf_matches(min_year: int = 2019) -> pd.DataFrame:
-    """Load local Sackmann WTA Quali/125/ITF CSVs (`wta_matches_qual_itf_*.csv`) when present.
+def _load_wta_itf_matches(min_year: int = 2019, max_year: int = 2025) -> pd.DataFrame:
+    """Load frozen historical Sackmann WTA Quali/125/ITF CSVs (`wta_matches_qual_itf_*.csv`, <= 2025).
 
     Guarded by directory existence so offline CI runs without raw archives never fail.
     Tags WTA 125 ('C') and Tour Qualifiers ('I','G','P','PM','W') as `level_file='lower'`
@@ -1225,7 +1317,7 @@ def _load_wta_itf_matches(min_year: int = 2019) -> pd.DataFrame:
     frames = []
     for fp in sorted(wta_dir.glob("wta_matches_qual_itf_[0-9]*.csv")):
         stem_yr = fp.stem.rsplit("_", 1)[-1]
-        if not (stem_yr.isdigit() and int(stem_yr) >= min_year):
+        if not (stem_yr.isdigit() and min_year <= int(stem_yr) <= max_year):
             continue
         try:
             d = pd.read_csv(fp, low_memory=False)
@@ -1281,6 +1373,12 @@ def main() -> None:
         print(f"  Appended {len(atp_fut):,} ATP ITF Futures rows (2019+) for lower-tier coverage", flush=True)
         bridged_raw = pd.concat([bridged_raw, atp_fut], ignore_index=True)
     bridged_df, _ = hm.prepare(bridged_raw)
+    freshness = bridge.compute_feed_freshness(bridged_raw)
+    print(f"  [FRESHNESS] max_dates={freshness['max_dates']} rows_2026+={freshness['rows_2026_plus']}", flush=True)
+    for tier_key in ("atp_tour", "atp_lower", "wta_tour", "wta_lower"):
+        md = freshness["max_dates"].get(tier_key)
+        if md is None or md <= "2026-06-05":
+            print(f"  WARN: feed {tier_key} appears stale (max_date={md}); check live TML / WTA API feeds", flush=True)
     v7_df = build_v7_ratings_table(bridged_df, raw_matches=bridged_raw)
 
     for tour in ("atp", "wta"):

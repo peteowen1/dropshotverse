@@ -49,10 +49,25 @@ def last_tour_dates(path: Path) -> dict[str, pd.Timestamp | None]:
     return out
 
 
+def last_lower_dates(path: Path) -> dict[str, pd.Timestamp | None]:
+    """Last lower-tier (Challenger / WTA 125K + Quali) match date per tour."""
+    r = pd.read_parquet(path, columns=["date", "tour", "level_file"])
+    r = r[r["level_file"] == "lower"]
+    out: dict[str, pd.Timestamp | None] = {}
+    for tour in TOURS:
+        d = r.loc[r["tour"] == tour, "date"]
+        out[tour] = pd.Timestamp(d.max()) if len(d) else None
+    return out
+
+
 def check_elo_inputs_fresh(overall: Path = OVERALL_PATH, set_: Path = SET_PATH, game: Path = GAME_PATH,
-                           max_lag_days: int = MAX_LAG_DAYS) -> dict[str, dict[str, pd.Timestamp | None]]:
+                           max_lag_days: int = MAX_LAG_DAYS,
+                           check_lower: bool = False,
+                           max_lower_behind_tour_days: int = 45) -> dict[str, dict[str, pd.Timestamp | None]]:
     """Raise StaleEloInputError if set or game Elo's last tour-level match
     date, for either tour, is more than max_lag_days behind overall Elo's.
+    When `check_lower=True`, also verifies Challenger / WTA 125K+Quali rows
+    are fresh (not stuck on frozen Sackmann) and aligned across all three files.
     Returns the dates it compared so a caller can log them."""
     dates = {"overall": last_tour_dates(overall), "set": last_tour_dates(set_), "game": last_tour_dates(game)}
     problems = []
@@ -70,10 +85,37 @@ def check_elo_inputs_fresh(overall: Path = OVERALL_PATH, set_: Path = SET_PATH, 
             if lag > max_lag_days:
                 problems.append(f"{tour}: {name} Elo ends {got.date()}, overall Elo ends {ref.date()} "
                                 f"({lag} days behind, limit {max_lag_days}); {path}")
+    if check_lower:
+        lower = {"overall": last_lower_dates(overall), "set": last_lower_dates(set_), "game": last_lower_dates(game)}
+        dates["lower_overall"] = lower["overall"]
+        dates["lower_set"] = lower["set"]
+        dates["lower_game"] = lower["game"]
+        for tour in TOURS:
+            t_ref = dates["overall"][tour]
+            l_ref = lower["overall"][tour]
+            if l_ref is None:
+                problems.append(f"{tour}: overall Elo ({overall}) has no lower-tier (Challenger/125K) rows")
+                continue
+            if t_ref is not None and (t_ref - l_ref).days > max_lower_behind_tour_days:
+                problems.append(
+                    f"{tour}: overall lower-tier ends {l_ref.date()}, {(t_ref - l_ref).days} days behind "
+                    f"tour-level {t_ref.date()} (limit {max_lower_behind_tour_days}); live Challenger/125K feed stale"
+                )
+            for name, path in (("set", set_), ("game", game)):
+                got = lower[name][tour]
+                if got is None:
+                    problems.append(f"{tour}: {name} Elo ({path}) has no lower-tier rows")
+                    continue
+                lag = (l_ref - got).days
+                if lag > max_lag_days:
+                    problems.append(
+                        f"{tour}: {name} lower-tier Elo ends {got.date()}, overall ends {l_ref.date()} "
+                        f"({lag} days behind, limit {max_lag_days}); {path}"
+                    )
     if problems:
         raise StaleEloInputError(
             "stale Elo input(s), refusing to rate with them:\n  " + "\n  ".join(problems)
-            + "\nRegenerate with: python regen_set_game_elo_with_bridge.py")
+            + "\nRegenerate with: python regen_elo_raw_with_bridge.py && python regen_set_game_elo_with_bridge.py")
     return dates
 
 
@@ -99,15 +141,26 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--set", dest="set_", type=Path, default=SET_PATH)
     ap.add_argument("--game", type=Path, default=GAME_PATH)
     ap.add_argument("--max-lag-days", type=int, default=MAX_LAG_DAYS)
+    ap.add_argument("--check-lower", action="store_true",
+                    help="also verify Challenger / WTA 125K+Quali freshness and alignment")
+    ap.add_argument("--max-lower-behind-tour-days", type=int, default=45)
     a = ap.parse_args(argv)
     try:
-        dates = check_elo_inputs_fresh(a.overall, a.set_, a.game, a.max_lag_days)
+        dates = check_elo_inputs_fresh(
+            a.overall, a.set_, a.game, a.max_lag_days,
+            check_lower=a.check_lower,
+            max_lower_behind_tour_days=a.max_lower_behind_tour_days,
+        )
     except StaleEloInputError as e:
         print(f"::error::{e}" if os.environ.get("GITHUB_ACTIONS") else f"ERROR: {e}", flush=True)
         return 1
     for tour in TOURS:
-        print(f"elo inputs fresh, {tour}: overall {dates['overall'][tour].date()}, set {dates['set'][tour].date()}, "
-              f"game {dates['game'][tour].date()}")
+        msg = (f"elo inputs fresh, {tour}: overall {dates['overall'][tour].date()}, "
+               f"set {dates['set'][tour].date()}, game {dates['game'][tour].date()}")
+        if a.check_lower:
+            msg += (f" | lower: overall {dates['lower_overall'][tour].date()}, "
+                    f"set {dates['lower_set'][tour].date()}, game {dates['lower_game'][tour].date()}")
+        print(msg)
     return 0
 
 

@@ -314,3 +314,118 @@ def test_wta_main_kalman_blend_antisymmetry_and_atp_noop() -> None:
     # ATP Main Tour does not apply WTA Kalman blend
     r_atp = ev7.price_v7_matchup(p1_k, p2_k, tour="atp", surface="Hard", best_of=3, tourney_level="A", match_date="2027-01-20")
     assert r_atp["wta_kalman_blend_applied"] is False
+
+
+def test_live_feed_bridge_frozen_sackmann_cutoff_and_hispanic_surname_keys() -> None:
+    import pandas as pd
+    import bridge_tennismylife as bridge
+
+    # Frozen Sackmann archive cutoff: strictly <= 2025-12-31
+    arch = pd.DataFrame({
+        "tourney_date": [20251228, 20251231, 20260104, 20260601],
+        "tour": ["atp", "atp", "atp", "atp"],
+        "level_file": ["tour", "lower", "tour", "lower"],
+    })
+    kept = bridge.filter_frozen_archive(arch)
+    assert list(kept["tourney_date"]) == [20251228, 20251231]
+
+    # Hispanic double surname matching: "Luis Carlos Alvarez Valdes" shares loose key with "Luis Carlos Alvarez"
+    k_sack = set(bridge.loose_keys("Luis Carlos Alvarez Valdes"))
+    k_tml = set(bridge.loose_keys("Luis Carlos Alvarez"))
+    assert "luiscarlosalvarez" in (k_sack & k_tml)
+
+    # Per-tier freshness reporting
+    raw = pd.DataFrame({
+        "tour": ["atp", "atp", "wta", "wta"],
+        "level_file": ["tour", "lower", "tour", "lower"],
+        "tourney_date": [20261210, 20261207, 20261122, 20261206],
+    })
+    fresh = bridge.compute_feed_freshness(raw)
+    assert fresh["max_dates"]["atp_tour"] == "2026-12-10"
+    assert fresh["max_dates"]["atp_lower"] == "2026-12-07"
+    assert fresh["max_dates"]["wta_tour"] == "2026-11-22"
+    assert fresh["max_dates"]["wta_lower"] == "2026-12-06"
+    assert fresh["rows_2026_plus"]["atp_lower"] == 1
+
+
+def test_fetch_wta_lower_matches_parser_codes_and_filtering() -> None:
+    import fetch_wta_lower_matches as fwta
+
+    t_125 = {
+        "tournamentGroup": {"id": 1128},
+        "year": 2026,
+        "title": "Mallorca 125",
+        "startDate": "2026-10-12",
+        "surface": "Clay",
+        "singlesDrawSize": 32,
+        "level": "WTA 125",
+    }
+    payload_125 = {
+        "matches": [
+            # Normal A win (Winner=2)
+            {"DrawMatchType": "S", "MatchState": "F", "DrawLevelType": "M", "RoundID": "1",
+             "Winner": "2", "PlayerNameFirstA": "Alice", "PlayerNameLastA": "Smith",
+             "PlayerNameFirstB": "Beth", "PlayerNameLastB": "Jones",
+             "ScoreString": "6-4,6-2", "MatchTimeStamp": "2026-10-12T10:00:00+00:00"},
+            # RET B win (Winner=5)
+            {"DrawMatchType": "S", "MatchState": "F", "DrawLevelType": "M", "RoundID": "Q",
+             "Winner": "5", "PlayerNameFirstA": "Andrea", "PlayerNameLastA": "Garcia",
+             "PlayerNameFirstB": "Laura", "PlayerNameLastB": "Samson",
+             "ScoreString": "6-0,0-0 Ret'd", "MatchTimeStamp": "2026-10-15T10:00:00+00:00"},
+            # W/O B win (Winner=7) in Q
+            {"DrawMatchType": "S", "MatchState": "F", "DrawLevelType": "Q", "RoundID": "2",
+             "Winner": "7", "PlayerNameFirstA": "Cara", "PlayerNameLastA": "Lee",
+             "PlayerNameFirstB": "Dana", "PlayerNameLastB": "Kim",
+             "ScoreString": " W/O", "MatchTimeStamp": "2026-10-11T10:00:00+00:00"},
+            # Doubles must be excluded
+            {"DrawMatchType": "D", "MatchState": "F", "DrawLevelType": "M", "RoundID": "F",
+             "Winner": "2", "PlayerNameFirstA": "A", "PlayerNameLastA": "B",
+             "PlayerNameFirstB": "C", "PlayerNameLastB": "D",
+             "ScoreString": "6-1,6-1", "MatchTimeStamp": "2026-10-16T10:00:00+00:00"},
+        ]
+    }
+    rows_125 = fwta.parse_tournament_matches(t_125, payload_125)
+    assert len(rows_125) == 3
+    assert rows_125[0]["winner_name"] == "Alice Smith" and rows_125[0]["round"] == "R32" and rows_125[0]["score"] == "6-4 6-2"
+    assert rows_125[1]["winner_name"] == "Laura Samson" and rows_125[1]["round"] == "QF" and "RET" in rows_125[1]["score"]
+    assert rows_125[2]["winner_name"] == "Dana Kim" and rows_125[2]["round"] == "Q2" and rows_125[2]["score"] == "W/O"
+    assert all(r["tourney_level"] == "C" for r in rows_125)
+
+    # WTA 500 keeps ONLY qualifying (Q), never main draw (M) which TML supplies
+    t_500 = dict(t_125, level="WTA 500", title="Brisbane 500", singlesDrawSize=48)
+    rows_500 = fwta.parse_tournament_matches(t_500, payload_125)
+    assert len(rows_500) == 1
+    assert rows_500[0]["round"] == "Q2" and rows_500[0]["tourney_level"] == "P"
+
+
+def test_v7_ratings_table_includes_data_freshness_column(tmp_path, monkeypatch) -> None:
+    import json
+    import pandas as pd
+
+    monkeypatch.setattr(ev7, "DD", tmp_path / "empty_dd")
+    monkeypatch.setattr(ev7, "SCRATCH_DIR", tmp_path / "empty_scratch")
+    raw = pd.DataFrame({
+        "tour": ["atp", "atp", "wta", "wta"],
+        "tourney_date": [20261210, 20261207, 20261122, 20261206],
+        "date": pd.to_datetime(["2026-12-10", "2026-12-07", "2026-11-22", "2026-12-06"]),
+        "surface": ["Hard", "Clay", "Hard", "Hard"],
+        "level_file": ["tour", "lower", "tour", "lower"],
+        "tourney_level": ["A", "C", "P", "C"],
+        "best_of": [3, 3, 3, 3],
+        "round": ["R32", "R16", "R32", "QF"],
+        "score": ["6-4 6-3", "6-2 6-4", "6-1 6-2", "7-5 6-4"],
+        "winner_id": [101, 102, 201, 202],
+        "loser_id": [103, 104, 203, 204],
+        "winner_uid": ["atp:101", "atp:102", "wta:201", "wta:202"],
+        "loser_uid": ["atp:103", "atp:104", "wta:203", "wta:204"],
+        "winner_name": ["P1", "P2", "W1", "W2"],
+        "loser_name": ["P3", "P4", "W3", "W4"],
+    })
+    tbl = ev7.build_v7_ratings_table(raw, raw_matches=raw)
+    assert "data_freshness" in tbl.columns
+    assert tbl["data_freshness"].notna().all()
+    fresh = json.loads(tbl["data_freshness"].iloc[0])
+    assert fresh["atp_tour"] == "2026-12-10"
+    assert fresh["atp_lower"] == "2026-12-07"
+    assert fresh["wta_tour"] == "2026-11-22"
+    assert fresh["wta_lower"] == "2026-12-06"
