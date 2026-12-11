@@ -1,89 +1,246 @@
-"""Fixes the stale-ratings gap Pete flagged: the archive's own source
-(Sackmann's tennis_atp/tennis_wta) went 404 on 2026-08-27, freezing our
-data at 2026-05-25. stats.tennismylife.org is a live, daily-updated ATP+WTA
-replacement (schema checked directly against known tournaments - matches
-Sackmann's column names and round/surface vocabulary almost exactly; the one
-real difference, tourney_level using "250"/"500" instead of Sackmann's "A",
-turns out not to matter under our frozen hyperparameters: k_mode='sackmann'
-never reads tourney_level for K-factor, and DSV_TIER_WEIGHT=1.0 makes hier's
-elite/non-elite split numerically identical either way).
+"""Live 2026+ match feed bridge replacing dead Jeff Sackmann CSVs across all tiers.
 
-Scoped-down crosswalk (not a full 50-year migration): only players active
-since 2026-05-25 need mapping (~216/tour), since the archive already covers
-everything before that. Read-only wrt elo_baseline.py/hierarchical_model.py -
-this only builds a BRIDGE dataframe with their exact expected schema and
-feeds it in via pd.concat before their own prepare()/load_prepared(), never
-edits their code.
+Sackmann's GitHub repos (`tennis_atp`, `tennis_wta`) went 404 on 2026-08-27,
+leaving local 2026 snapshots frozen at late May / early June 2026. This bridge
+treats Sackmann strictly as a frozen historical archive (`<= 2025-12-31`) and
+supplies ALL 2026+ matches from active, open public feeds:
 
-New players (genuinely absent from the archive under any name checked) get
-a synthetic large numeric id (9e8 + stable hash) - a real Sackmann id in
-this archive is 5-6 digits, so there's no realistic collision risk.
+  - ATP Main Tour (`level_file='tour'`):
+      stats.tennismylife.org/data/{year}.csv + ongoing_tourneys.csv
+  - ATP Challengers & Tour Qualifying (`level_file='lower'`):
+      stats.tennismylife.org/data/{year}_challenger.csv
+      + challenger_ongoing_tourneys.csv
+      + atp_quali/{year}_atp_quali.csv
+  - WTA Main Tour (`level_file='tour'`):
+      stats.tennismylife.org/data/{year}_wta.csv + wta_ongoing_tourneys.csv
+  - WTA 125K (Main + Qualifying) & WTA Tour Qualifying (`level_file='lower'`):
+      api.wtatennis.com/tennis via `fetch_wta_lower_matches.py`
+
+Read-only with respect to `elo_baseline.py` / `hierarchical_model.py`: builds a
+bridge DataFrame with their exact expected schema and feeds it in via
+`load_matches_with_bridge()` after filtering the Sackmann archive to `<= 2025`.
+
+Player ID crosswalk:
+  - Maps live player names back to frozen `<= 2025` Sackmann IDs across main,
+    qual_chall, qual_itf, and futures archives (`_archive_names`), so graduating
+    ITF/Challenger players connect to their full historical record.
+  - Collision-safe `loose_keys` fallback handles punctuation, surname-first order,
+    middle names, and Hispanic double surnames (e.g. "Luis Carlos Alvarez Valdes"
+    <-> "Luis Carlos Alvarez"), dropping any ambiguous key automatically.
+  - Genuinely new players get a stable synthetic numeric ID (`900_000_000 + hash`)
+    that never collides with 5-6 digit Sackmann IDs.
 """
 from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import io
+import os
 import re
+import time
 import unicodedata
 import urllib.error
+import urllib.request
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
 import _common
+
 DD = _common.DD
-# One file per season per tour: {year}.csv (ATP) and {year}_wta.csv (WTA).
-# The year used to be hard-coded to 2026, which would have frozen the ratings
-# at the end of 2026 with every check still green. Every season from
-# FIRST_TML_SEASON to the current one is read; BRIDGE_CUTOFF still decides
-# which rows count, so the older seasons only add history, never duplicates.
+TML_CACHE_DIR = DD / "raw" / "tml"
+CACHE_TTL_HOURS = float(os.environ.get("DSV_LIVE_FEED_CACHE_HOURS", "3.0"))
+UA = "dropshotverse/0.2 (non-commercial research)"
+
+# Live feeds replace Sackmann for ALL seasons >= 2026; Sackmann is strictly
+# a frozen historical archive <= 2025-12-31.
 FIRST_TML_SEASON = 2026
-TML_URL_PATTERNS = {"atp": "https://stats.tennismylife.org/data/{year}.csv",
-                    "wta": "https://stats.tennismylife.org/data/{year}_wta.csv"}
-BRIDGE_CUTOFF = pd.Timestamp("2026-05-25")   # archive's own last known date - only bridge matches strictly after this
+ARCHIVE_MAX_DATE = pd.Timestamp("2025-12-31")
+ARCHIVE_MAX_INT = 20251231
+BRIDGE_CUTOFF = ARCHIVE_MAX_DATE  # backwards-compatible alias
 
+TML_URL_PATTERNS = {
+    "atp": "https://stats.tennismylife.org/data/{year}.csv",
+    "wta": "https://stats.tennismylife.org/data/{year}_wta.csv",
+    "atp_challenger": "https://stats.tennismylife.org/data/{year}_challenger.csv",
+    "atp_quali": "https://stats.tennismylife.org/data/atp_quali/{year}_atp_quali.csv",
+}
 
-def tml_seasons(today: dt.date | None = None) -> list[int]:
-    """Every season the bridge reads: FIRST_TML_SEASON up to today's year."""
-    today = today or dt.date.today()
-    return list(range(FIRST_TML_SEASON, max(today.year, FIRST_TML_SEASON) + 1))
+TML_ONGOING_URLS = {
+    "atp": "https://stats.tennismylife.org/data/ongoing_tourneys.csv",
+    "atp_challenger": "https://stats.tennismylife.org/data/challenger_ongoing_tourneys.csv",
+    "wta": "https://stats.tennismylife.org/data/wta_ongoing_tourneys.csv",
+}
 
+BRIDGE_COLS = [
+    "tourney_date",
+    "tourney_level",
+    "surface",
+    "score",
+    "best_of",
+    "round",
+    "winner_id",
+    "loser_id",
+    "winner_name",
+    "loser_name",
+    "w_svpt",
+    "w_1stWon",
+    "w_2ndWon",
+    "l_svpt",
+    "l_1stWon",
+    "l_2ndWon",
+]
 
-def tml_url(tour: str, year: int) -> str:
-    return TML_URL_PATTERNS[tour].format(year=year)
+STAT_COLS = ["w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon"]
 
-
-def read_tml(tour: str, today: dt.date | None = None, reader=pd.read_csv) -> pd.DataFrame:
-    """Every season's file for `tour`, stacked. A new season's file that is
-    not published yet (404 in January) is skipped with a warning; any other
-    missing season is an error, because that is the source going away."""
-    today = today or dt.date.today()
-    frames = []
-    for year in tml_seasons(today):
-        url = tml_url(tour, year)
-        try:
-            frames.append(reader(url, low_memory=False))
-        except urllib.error.HTTPError as e:
-            if e.code == 404 and year == today.year and today.month == 1:
-                log(f"  WARN: {url} is not published yet (404); the new season "
-                    f"has no matches in the bridge until it is")
-                continue
-            raise
-    return pd.concat(frames, ignore_index=True)
-
-# Hand-verified overrides for real name-order/hyphenation mismatches (same
-# discipline as parse_us_open_draws.py's - checked against the archive
-# directly, not guessed). Keys are TML spellings (post accent-strip/lower).
+# Hand-verified overrides for real name-order/hyphenation mismatches.
+# Keys are live-feed spellings (post accent-strip/lower).
 MANUAL_NAME_OVERRIDES = {
     "felix auger-aliassime": "felix auger aliassime",
     "jan-lennard struff": "jan lennard struff",
     "j j wolf": "j j wolf",
 }
 
+# A looser match is only trusted for an archive id that has played this recently.
+LOOSE_MIN_YEAR = 2022
+
 
 def log(m: str) -> None:
     print(m, flush=True)
+
+
+def tml_seasons(today: dt.date | None = None) -> list[int]:
+    """Every live season the bridge reads: FIRST_TML_SEASON up to today's year."""
+    today = today or dt.date.today()
+    return list(range(FIRST_TML_SEASON, max(today.year, FIRST_TML_SEASON) + 1))
+
+
+def tml_url(feed: str, year: int) -> str:
+    return TML_URL_PATTERNS[feed].format(year=year)
+
+
+def _fetch_csv_cached(
+    url: str,
+    cache_path: Path,
+    reader=None,
+    allow_404: bool = False,
+) -> pd.DataFrame | None:
+    """Fetch a CSV URL with local disk caching and graceful offline fallback."""
+    if reader is not None:
+        try:
+            return reader(url, low_memory=False)
+        except urllib.error.HTTPError as e:
+            if allow_404 and e.code == 404:
+                return None
+            raise
+
+    offline = os.environ.get("DSV_LIVE_FEED_OFFLINE", "0") == "1"
+    if cache_path.exists():
+        age_h = (time.time() - cache_path.stat().st_mtime) / 3600.0
+        if offline or age_h < CACHE_TTL_HOURS:
+            try:
+                return pd.read_csv(cache_path, low_memory=False)
+            except Exception:
+                pass
+
+    if offline:
+        return None
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            raw = resp.read()
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_bytes(raw)
+        return pd.read_csv(io.BytesIO(raw), low_memory=False)
+    except urllib.error.HTTPError as e:
+        if allow_404 and e.code == 404:
+            return None
+        if cache_path.exists():
+            log(f"  WARN: {url} returned HTTP {e.code}; falling back to cached {cache_path.name}")
+            return pd.read_csv(cache_path, low_memory=False)
+        raise
+    except Exception as exc:
+        if cache_path.exists():
+            log(f"  WARN: {url} failed ({exc}); falling back to cached {cache_path.name}")
+            return pd.read_csv(cache_path, low_memory=False)
+        if allow_404:
+            log(f"  WARN: optional feed {url} unavailable ({exc}); skipping")
+            return None
+        raise
+
+
+def read_tml(feed: str, today: dt.date | None = None, reader=None) -> pd.DataFrame:
+    """Stack every live season's CSV for `feed` (`atp`, `wta`, `atp_challenger`, `atp_quali`).
+
+    A new season's file that is not published yet (404 in January) is skipped
+    with a warning; any other missing required season raises unless cached.
+    """
+    today = today or dt.date.today()
+    frames = []
+    for year in tml_seasons(today):
+        url = tml_url(feed, year)
+        cache_path = TML_CACHE_DIR / f"tml_{feed}_{year}.csv"
+        is_jan_new_year = year == today.year and today.month == 1
+        df = _fetch_csv_cached(url, cache_path, reader=reader, allow_404=is_jan_new_year)
+        if df is None:
+            if is_jan_new_year:
+                log(
+                    f"  WARN: {url} is not published yet (404); the new season "
+                    f"has no matches in {feed} until it is"
+                )
+            continue
+        if len(df):
+            frames.append(df)
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True)
+
+
+def read_tml_ongoing(feed: str, reader=None) -> pd.DataFrame:
+    """Fetch TennisMyLife ongoing-tournaments CSV for `feed` (`atp`, `atp_challenger`, `wta`)."""
+    url = TML_ONGOING_URLS.get(feed)
+    if not url:
+        return pd.DataFrame()
+    cache_path = TML_CACHE_DIR / f"tml_{feed}_ongoing.csv"
+    df = _fetch_csv_cached(url, cache_path, reader=reader, allow_404=True)
+    if df is None or df.empty:
+        return pd.DataFrame()
+    return df
+
+
+def _dedupe_live_frames(frames: list[pd.DataFrame]) -> pd.DataFrame:
+    """Concatenate non-empty live frames and drop duplicates across yearly + ongoing files."""
+    non_empty = [f for f in frames if f is not None and not f.empty]
+    if not non_empty:
+        return pd.DataFrame()
+    df = pd.concat(non_empty, ignore_index=True)
+    df["date"] = pd.to_datetime(
+        df["tourney_date"].astype(str).str.slice(0, 8),
+        format="%Y%m%d",
+        errors="coerce",
+    )
+    df = df[df["date"] > ARCHIVE_MAX_DATE].copy()
+    if df.empty:
+        return df
+
+    # Dedup key: prefer tourney_id when present alongside round + players.
+    # Ongoing files can briefly overlap with the seasonal file on Monday rollover.
+    if {"tourney_id", "round", "winner_name", "loser_name"}.issubset(df.columns):
+        df["_dk_tid"] = df["tourney_id"].fillna("").astype(str).str.strip()
+        df["_dk_rnd"] = df["round"].fillna("").astype(str).str.strip().str.upper()
+        df["_dk_w"] = df["winner_name"].fillna("").astype(str).str.strip().str.lower()
+        df["_dk_l"] = df["loser_name"].fillna("").astype(str).str.strip().str.lower()
+        df = df.drop_duplicates(
+            subset=["_dk_tid", "_dk_rnd", "_dk_w", "_dk_l"], keep="last"
+        ).drop(columns=["_dk_tid", "_dk_rnd", "_dk_w", "_dk_l"])
+    elif {"tourney_date", "round", "winner_name", "loser_name"}.issubset(df.columns):
+        df = df.drop_duplicates(
+            subset=["tourney_date", "round", "winner_name", "loser_name"], keep="last"
+        )
+    return df.reset_index(drop=True)
 
 
 def strip_accents(s: str) -> str:
@@ -94,12 +251,6 @@ def norm(name: str) -> str:
     return strip_accents(str(name)).lower().strip()
 
 
-# A looser match is only trusted for an archive id that has played this recently.
-# The bridge exists for players active since BRIDGE_CUTOFF, so a real match for
-# one of them has recent archive history; a retired homonym from 1998 does not.
-LOOSE_MIN_YEAR = 2024
-
-
 def _tokens(name: str) -> list[str]:
     """Accent-stripped, lower-cased words, letters only ("J.J. Wolf" -> j, j, wolf)."""
     return [t for t in re.split(r"[^a-z]+", strip_accents(str(name)).lower()) if t]
@@ -108,16 +259,12 @@ def _tokens(name: str) -> list[str]:
 def loose_keys(name: str) -> list[str]:
     """Keys tried, strictest first, when the exact `norm` key misses.
 
-    The archive and TML spell the same player differently and `norm` keeps
-    punctuation and word order, so each pair below missed and the player got a
-    synthetic id with no history (issue #45):
-      letters     "Elena Gabriela Ruse" / "Elena-Gabriela Ruse", "J.J. Wolf" / "J. J. Wolf"
-      sorted      "Xinyu Wang" / "Wang Xinyu" (surname first)
-      first+last  "Gabriela Knutson" / "Gabriela Andrea Knutson" (middle name)
-    One key namespace, not one per kind: a two-word name's first+last key is
-    its letters key, and that is how "Gabriela Knutson" reaches the archive's
-    three-word entry. Same three ideas as usopen_live_draw._alt_keys, which the
-    draw already uses."""
+    Handles:
+      letters      "Elena Gabriela Ruse" / "Elena-Gabriela Ruse", "J.J. Wolf" / "J. J. Wolf"
+      sorted       "Xinyu Wang" / "Wang Xinyu" (surname first)
+      first+last   "Gabriela Knutson" / "Gabriela Andrea Knutson" (middle name)
+      drop-last    "Luis Carlos Alvarez Valdes" / "Luis Carlos Alvarez" (Hispanic double surname)
+    """
     toks = _tokens(name)
     if not toks:
         return []
@@ -125,6 +272,8 @@ def loose_keys(name: str) -> list[str]:
     if len(toks) >= 2:
         keys.append("".join(sorted(toks)))
         keys.append(toks[0] + toks[-1])
+    if len(toks) >= 3:
+        keys.append("".join(toks[:-1]))
     return list(dict.fromkeys(keys))
 
 
@@ -134,40 +283,42 @@ def synthetic_id(name: str) -> int:
 
 
 def _archive_names(tour: str) -> pd.DataFrame:
-    """Every (name, id, year) the archive's tour-level, qualifying and ITF
-    files give a winner or loser, in file order then row order, winner before
-    loser within a row. Empty when no file exists."""
+    """Every (name, id, year) in the frozen Sackmann archive (`<= 2025`) across
+    tour-level, qual_chall, qual_itf, and futures files, in deterministic order.
+    """
     frames = []
-    for suffix in ("", "_qual_chall", "_qual_itf"):
-        for year in range(1995, 2027):
+    for suffix in ("", "_qual_chall", "_qual_itf", "_futures"):
+        for year in range(1995, FIRST_TML_SEASON):
             p = DD / f"raw/github/{tour}/{tour}_matches{suffix}_{year}.csv"
             if not p.exists():
                 continue
-            f = pd.read_csv(p, low_memory=False,
-                            usecols=["winner_id", "winner_name", "loser_id", "loser_name"])
+            try:
+                f = pd.read_csv(
+                    p,
+                    low_memory=False,
+                    usecols=["winner_id", "winner_name", "loser_id", "loser_name"],
+                )
+            except Exception:
+                continue
+            if f.empty:
+                continue
             f["year"] = year
             frames.append(f)
     if not frames:
         return pd.DataFrame({"name": [], "id": [], "year": []})
     df = pd.concat(frames, ignore_index=True)
-    # interleave winner/loser per row so the order matches the row loop
-    long = pd.DataFrame({
-        "name": np.column_stack([df["winner_name"].values, df["loser_name"].values]).ravel(),
-        "id": np.column_stack([df["winner_id"].values, df["loser_id"].values]).ravel(),
-        "year": np.repeat(df["year"].values, 2),
-    })
-    return long[pd.notna(long["id"])]
+    long = pd.DataFrame(
+        {
+            "name": np.column_stack([df["winner_name"].values, df["loser_name"].values]).ravel(),
+            "id": np.column_stack([df["winner_id"].values, df["loser_id"].values]).ravel(),
+            "year": np.repeat(df["year"].values, 2),
+        }
+    )
+    return long[pd.notna(long["id"]) & pd.notna(long["name"])]
 
 
 def build_name_to_id(tour: str) -> dict[str, int]:
-    """Archive's own winner_name/loser_name -> winner_id/loser_id, tour-level
-    files only (matches TML's 2026.csv scope) - same source of truth
-    parse_us_open_draws.py's crosswalk used."""
-    # Vectorised 2026-09-06 (ticket 40): the previous iterrows() over ~930K
-    # rows was 38% of a live run. Semantics kept exactly: files in the same
-    # order, rows in order, winner before loser within a row, and the LAST
-    # occurrence of a normalised name wins. Verified identical by
-    # tune_scratch/verify_perf1_name_to_id.py.
+    """Frozen archive's winner_name/loser_name -> winner_id/loser_id (last occurrence wins)."""
     long = _archive_names(tour)
     name_to_id: dict[str, int] = {}
     if len(long):
@@ -176,17 +327,17 @@ def build_name_to_id(tour: str) -> dict[str, int]:
         long = long.assign(key=long["name"].map(key_of))
         last = long.drop_duplicates(subset="key", keep="last")
         name_to_id = dict(zip(last["key"], last["id"].astype("int64").map(int)))
-    for wiki_key, archive_key in MANUAL_NAME_OVERRIDES.items():
+    for alias_key, archive_key in MANUAL_NAME_OVERRIDES.items():
         if archive_key in name_to_id:
-            name_to_id[wiki_key] = name_to_id[archive_key]
+            name_to_id[alias_key] = name_to_id[archive_key]
     return name_to_id
 
 
 def build_loose_name_to_id(tour: str) -> dict[str, int]:
-    """`loose_keys` key -> id, over archive ids seen in LOOSE_MIN_YEAR or later.
-    A key that reaches more than one id is dropped, not resolved: attaching one
-    real player's history to another is worse than the synthetic id this is the
-    fallback for, because it looks right."""
+    """`loose_keys` key -> id, over archive ids seen in LOOSE_MIN_YEAR..2025.
+
+    Any key reaching more than one archive id is dropped (collision-safe).
+    """
     long = _archive_names(tour)
     long = long[long["year"] >= LOOSE_MIN_YEAR].drop_duplicates(subset=["name", "id"])
     rows = [(key, int(i)) for name, i in zip(long["name"], long["id"]) for key in loose_keys(name)]
@@ -197,21 +348,23 @@ def build_loose_name_to_id(tour: str) -> dict[str, int]:
     return dict(zip(unique["key"], unique["id"]))
 
 
-def build_bridge(tour: str) -> pd.DataFrame:
-    seasons = tml_seasons()
-    log(f"[{tour}] downloading tennismylife data for {seasons[0]}-{seasons[-1]}...")
-    tml = read_tml(tour)
-    tml["date"] = pd.to_datetime(tml["tourney_date"], format="%Y%m%d", errors="coerce")
-    tml = tml[tml["date"] > BRIDGE_CUTOFF].copy()
-    log(f"  {len(tml)} rows after {BRIDGE_CUTOFF.date()}")
+def _resolve_ids_and_format(
+    df: pd.DataFrame,
+    tour: str,
+    level_file: str,
+    name_to_id: dict[str, int],
+    loose: dict[str, int],
+) -> tuple[pd.DataFrame, int, int]:
+    """Resolve player names to frozen archive IDs (or stable synthetic IDs) and normalize columns."""
+    if df.empty:
+        return pd.DataFrame(columns=BRIDGE_COLS + ["tour", "level_file"]), 0, 0
 
-    name_to_id = build_name_to_id(tour)
-    loose = build_loose_name_to_id(tour)
-    n_new = n_loose = 0
-    loose_hits: dict[str, int] = {}
+    work = df.copy()
+    n_new = 0
+    n_loose = 0
     for side in ("winner", "loser"):
         ids = []
-        for name in tml[f"{side}_name"]:
+        for name in work[f"{side}_name"]:
             key = norm(name)
             if key in name_to_id:
                 ids.append(name_to_id[key])
@@ -220,46 +373,176 @@ def build_bridge(tour: str) -> pd.DataFrame:
             if hit is not None:
                 ids.append(hit)
                 n_loose += 1
-                loose_hits[name] = hit
             else:
                 ids.append(synthetic_id(key))
                 n_new += 1
-        tml[f"{side}_id"] = ids
-    if loose_hits:
-        log(f"  {n_loose} slots matched the archive by a looser name key: "
-            + ", ".join(f"{n} -> {i}" for n, i in sorted(loose_hits.items())))
-    log(f"  {n_new} winner/loser slots resolved to a synthetic new-player id "
-        f"(genuinely absent from the archive under any spelling checked)")
+        work[f"{side}_id"] = ids
 
-    # Match hierarchical_model.py's load_matches() column set exactly (the
-    # stricter of the two schemas - elo_baseline.py's is a subset of these).
-    cols = ["tourney_date", "tourney_level", "surface", "score", "best_of", "round",
-           "winner_id", "loser_id", "winner_name", "loser_name",
-           "w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon"]
-    out = tml[cols].copy()
-    # TML has at least one corrupted stat cell in the wild (a literal
-    # "-35.9%" string found in l_2ndWon during this build, which silently
-    # turns pandas' WHOLE column to object dtype and crashes hierarchical_
-    # model.py's arithmetic downstream) - coerce numeric stat columns
-    # explicitly so one bad cell becomes a clean NaN (falls back to regime B
-    # for that match, the correct/safe treatment) instead of poisoning the
-    # column's dtype for every row.
-    stat_cols = ["w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon"]
-    for c in stat_cols:
+    for c in BRIDGE_COLS:
+        if c not in work.columns:
+            work[c] = np.nan
+    out = work[BRIDGE_COLS].copy()
+    for c in STAT_COLS:
         out[c] = pd.to_numeric(out[c], errors="coerce")
+    out["best_of"] = pd.to_numeric(out["best_of"], errors="coerce").fillna(3).astype(int)
     out["tour"] = tour
-    out["level_file"] = "tour"   # TML's 2026.csv is the tour-level file, same scope as *_matches_2026.csv
-    return out
+    out["level_file"] = level_file
+    return out, n_loose, n_new
 
 
-def load_matches_with_bridge(loader_module) -> pd.DataFrame:
-    """loader_module is elo_baseline or hierarchical_model - calls its OWN
-    unmodified load_matches(), then appends the tennismylife bridge for both
-    tours. Callers pass the result straight into that same module's
-    prepare()/load_prepared(), unchanged."""
-    archive = loader_module.load_matches()
-    bridges = [build_bridge(tour) for tour in ("atp", "wta")]
+def _read_wta_lower(today: dt.date | None = None) -> pd.DataFrame:
+    """Load live 2026+ WTA 125K + WTA Tour Qualifying matches via `fetch_wta_lower_matches`."""
+    try:
+        import fetch_wta_lower_matches as fwta
+    except Exception as exc:
+        log(f"  WARN: fetch_wta_lower_matches import failed ({exc}); skipping WTA lower feed")
+        return pd.DataFrame()
+
+    offline = os.environ.get("DSV_LIVE_FEED_OFFLINE", "0") == "1"
+    try:
+        return fwta.fetch_wta_lower_seasons(
+            first_year=FIRST_TML_SEASON,
+            today=today,
+            allow_network=not offline,
+        )
+    except Exception as exc:
+        log(f"  WARN: WTA lower feed refresh failed ({exc}); trying cached CSVs")
+        return fwta.fetch_wta_lower_seasons(
+            first_year=FIRST_TML_SEASON,
+            today=today,
+            allow_network=False,
+        )
+
+
+def build_bridge(
+    tour: str,
+    include_lower: bool = True,
+    today: dt.date | None = None,
+) -> pd.DataFrame:
+    """Build live 2026+ match DataFrame for `tour` (`atp` or `wta`) across tour + lower tiers."""
+    today = today or dt.date.today()
+    seasons = tml_seasons(today)
+    log(f"[{tour}] loading live feeds for {seasons[0]}-{seasons[-1]} (replacing dead Sackmann 2026+)...")
+
+    name_to_id = build_name_to_id(tour)
+    loose = build_loose_name_to_id(tour)
+    parts: list[pd.DataFrame] = []
+
+    # 1. Main Tour (TennisMyLife seasonal + ongoing)
+    tour_raw = _dedupe_live_frames([read_tml(tour, today=today), read_tml_ongoing(tour)])
+    tour_out, l_t, n_t = _resolve_ids_and_format(tour_raw, tour, "tour", name_to_id, loose)
+    if not tour_out.empty:
+        max_dt = pd.to_datetime(
+            tour_out["tourney_date"].astype(str).str.slice(0, 8), format="%Y%m%d", errors="coerce"
+        ).max()
+        log(
+            f"  [{tour}:tour]  {len(tour_out):,} rows through {max_dt.date()} "
+            f"(loose={l_t}, new_ids={n_t})"
+        )
+        parts.append(tour_out)
+
+    # 2. Lower Tier (ATP Challengers + ATP Quali via TML; WTA 125K + WTA Quali via WTA API)
+    if include_lower:
+        if tour == "atp":
+            ch_raw = _dedupe_live_frames(
+                [
+                    read_tml("atp_challenger", today=today),
+                    read_tml_ongoing("atp_challenger"),
+                ]
+            )
+            quali_raw = _dedupe_live_frames([read_tml("atp_quali", today=today)])
+            lower_raw = _dedupe_live_frames([ch_raw, quali_raw])
+        else:
+            lower_raw = _dedupe_live_frames([_read_wta_lower(today=today)])
+
+        lower_out, l_l, n_l = _resolve_ids_and_format(lower_raw, tour, "lower", name_to_id, loose)
+        if not lower_out.empty:
+            max_dt = pd.to_datetime(
+                lower_out["tourney_date"].astype(str).str.slice(0, 8),
+                format="%Y%m%d",
+                errors="coerce",
+            ).max()
+            log(
+                f"  [{tour}:lower] {len(lower_out):,} rows through {max_dt.date()} "
+                f"(loose={l_l}, new_ids={n_l})"
+            )
+            parts.append(lower_out)
+        else:
+            log(f"  WARN: [{tour}:lower] returned 0 rows for {seasons[0]}-{seasons[-1]}")
+
+    if not parts:
+        return pd.DataFrame(columns=BRIDGE_COLS + ["tour", "level_file"])
+    return pd.concat(parts, ignore_index=True)
+
+
+def filter_frozen_archive(archive: pd.DataFrame) -> pd.DataFrame:
+    """Keep Sackmann archive rows strictly <= 2025-12-31 (never dead 2026 Sackmann)."""
+    if archive.empty or "tourney_date" not in archive.columns:
+        return archive
+    dt_int = pd.to_numeric(archive["tourney_date"].astype(str).str.slice(0, 8), errors="coerce")
+    keep = dt_int <= ARCHIVE_MAX_INT
+    n_dropped = int((~keep).sum())
+    if n_dropped:
+        log(f"  filtered {n_dropped:,} frozen Sackmann 2026+ rows (archive capped at <= 2025-12-31)")
+    return archive.loc[keep].copy()
+
+
+def load_matches_with_bridge(loader_module, include_lower: bool = True) -> pd.DataFrame:
+    """Load frozen Sackmann archive (`<= 2025`) and append live 2026+ feeds (TML + WTA API).
+
+    Works unchanged with `elo_baseline`, `elo_raw_ratings_for_xgb`, and
+    `hierarchical_model`. Callers pass the result straight into that same
+    module's `prepare()`.
+    """
+    archive = filter_frozen_archive(loader_module.load_matches())
+    bridges = [build_bridge(tour, include_lower=include_lower) for tour in ("atp", "wta")]
     combined = pd.concat([archive, *bridges], ignore_index=True)
-    log(f"combined: {len(archive):,} archive rows + {sum(len(b) for b in bridges):,} bridge rows "
-        f"= {len(combined):,}")
+    log(
+        f"combined: {len(archive):,} frozen archive rows (<= 2025) + "
+        f"{sum(len(b) for b in bridges):,} live 2026+ rows = {len(combined):,}"
+    )
     return combined
+
+
+def compute_feed_freshness(df: pd.DataFrame) -> dict[str, Any]:
+    """Summarize exact max date and 2026+ row counts per (tour, level_file)."""
+    out: dict[str, Any] = {
+        "archive_cutoff": "2025-12-31",
+        "sources": {
+            "atp_tour": "tennismylife (2026+ yearly + ongoing)",
+            "atp_lower": "tennismylife (2026+ challenger + ongoing + atp_quali)",
+            "wta_tour": "tennismylife (2026+ wta + ongoing)",
+            "wta_lower": "api.wtatennis.com (2026+ WTA 125K + tour qualifying)",
+            "historical_archive": "sackmann (frozen <= 2025)",
+        },
+        "max_dates": {},
+        "rows_2026_plus": {},
+    }
+    if df is None or df.empty:
+        return out
+
+    if "date" in df.columns:
+        dts = pd.to_datetime(df["date"], errors="coerce")
+    else:
+        dts = pd.to_datetime(
+            df["tourney_date"].astype(str).str.slice(0, 8), format="%Y%m%d", errors="coerce"
+        )
+    tours = df["tour"].astype(str).str.lower() if "tour" in df.columns else pd.Series("", index=df.index)
+    levels = (
+        df["level_file"].astype(str).str.lower()
+        if "level_file" in df.columns
+        else pd.Series("", index=df.index)
+    )
+
+    for tour in ("atp", "wta"):
+        for lf in ("tour", "lower", "futures"):
+            key = f"{tour}_{lf}"
+            mask = (tours == tour) & (levels == lf)
+            sub_dt = dts[mask].dropna()
+            if not sub_dt.empty:
+                out["max_dates"][key] = str(sub_dt.max().date())
+                out["rows_2026_plus"][key] = int((sub_dt > ARCHIVE_MAX_DATE).sum())
+            else:
+                out["max_dates"][key] = None
+                out["rows_2026_plus"][key] = 0
+    return out

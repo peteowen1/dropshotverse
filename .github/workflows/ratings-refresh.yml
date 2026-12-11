@@ -45,7 +45,7 @@ jobs:
           python-version: "3.13"
 
       - name: Install dependencies
-        run: pip install pandas numpy xgboost pyarrow
+        run: pip install pandas numpy scipy xgboost pyarrow
 
       - name: Fetch archive and model inputs from Releases
         shell: bash
@@ -53,13 +53,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p dropshotdata/raw dropshotdata/tune_scratch dropshotdata/blog
+          mkdir -p dropshotdata/raw dropshotdata/raw/tml dropshotdata/raw/wta_api dropshotdata/tune_scratch dropshotdata/blog
           gh release download "$ARCHIVE_TAG" --pattern sackmann_archive_raw.tar.gz --dir dropshotdata/raw
           tar -xzf dropshotdata/raw/sackmann_archive_raw.tar.gz -C dropshotdata/raw
           rm dropshotdata/raw/sackmann_archive_raw.tar.gz
           gh release download "$INPUTS_TAG" --dir dropshotdata/tune_scratch
           (cd dropshotdata/tune_scratch && unzip -q xgb_bagged_model_cache_v2_setgame.zip && rm xgb_bagged_model_cache_v2_setgame.zip)
           test "$(find dropshotdata/raw/github -name '*.csv' | wc -l)" -gt 400
+
+      - name: Fetch live 2026+ TML (Main + Challenger + Quali) & WTA 125K/Quali feeds
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          yr=$(date -u +%Y)
+          # Seed cached WTA lower CSV from the daily archive Release if available
+          gh release download tennismylife-archive --pattern "wta_lower.csv" --dir dropshotdata/raw/wta_api --clobber 2>/dev/null || true
+          if [ -f dropshotdata/raw/wta_api/wta_lower.csv ] && [ ! -f "dropshotdata/raw/wta_api/wta_lower_${yr}.csv" ]; then
+            cp dropshotdata/raw/wta_api/wta_lower.csv "dropshotdata/raw/wta_api/wta_lower_${yr}.csv"
+          fi
+          python dropshotdata/scripts/ingest_tml_2026.py
 
       # Optional: the published live projection carries the field as the bracket
       # stood, including late entrants the locked pre-tournament file lacks
@@ -89,7 +103,7 @@ jobs:
           start=$(date +%s)
           python regen_set_game_elo_with_bridge.py
           echo "::notice::regen_set_game_elo_with_bridge took $(( $(date +%s) - start )) s"
-          python elo_freshness.py
+          python elo_freshness.py --check-lower
 
       - name: Build ratings.parquet only (timed)
         working-directory: dropshotdata/scripts
@@ -117,16 +131,21 @@ jobs:
           print(d.shape, "as of", d["ratings_as_of"].iloc[0])
           for t in ("atp", "wta"):
               print(t, d[d.tour == t].nlargest(5, "bt_rating")[["player_name", "elo_overall", "bt_rating"]].to_string(index=False))
+          import json
           v7 = pd.read_parquet("dropshotdata/blog/v7_ratings.parquet")
           req = {
               "ridge_bt_overall", "elo_overall", "rsr_a", "set_elo",
               "kal_mu", "kal_var", "days_since_last", "matches_7d", "prev_retired", "prev_match_3set",
+              "data_freshness",
           }
           missing = req - set(v7.columns)
           assert not missing, f"v7_ratings.parquet missing v7.2 columns: {missing}"
-          for col in ("kal_mu", "kal_var", "days_since_last", "matches_7d", "prev_retired", "prev_match_3set"):
+          for col in ("kal_mu", "kal_var", "days_since_last", "matches_7d", "prev_retired", "prev_match_3set", "data_freshness"):
               assert v7[col].notna().all(), f"v7_ratings.parquet has NaNs in {col}"
-          print(f"v7_ratings.parquet verified: {v7.shape} (Elo cov={100*v7['elo_overall'].notna().mean():.1f}%)")
+          fresh = json.loads(v7["data_freshness"].iloc[0])
+          for k in ("atp_tour", "atp_lower", "wta_tour", "wta_lower"):
+              assert fresh.get(k) and fresh[k] > "2026-06-05", f"stale live feed {k}={fresh.get(k)} in data_freshness={fresh}"
+          print(f"v7_ratings.parquet verified: {v7.shape} (Elo cov={100*v7['elo_overall'].notna().mean():.1f}%, freshness={fresh})")
           EOF
 
       - uses: actions/setup-node@v7

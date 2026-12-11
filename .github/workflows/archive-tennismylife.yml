@@ -50,28 +50,34 @@ jobs:
       - name: Install pandas
         run: python -m pip install --quiet pandas
 
-      - name: Fetch and sanity-check both feeds
+      - name: Fetch and sanity-check all live feeds (TML Main + Challenger + Quali + WTA 125K/Quali)
         id: fetch
         run: |
           python - <<'PY'
           import datetime as _dt, io, json, os, sys, urllib.error, urllib.request
+          from pathlib import Path
           import pandas as pd
 
-          # The current season's file, by today's date (the year was once
-          # hard-coded to 2026). In January the new season's file may not be
-          # published yet, or still too small to pass the size check below;
-          # then the finished previous season is archived instead, with a
-          # warning. Any other 404 fails the job.
-          PATTERNS = {"atp": "https://stats.tennismylife.org/data/{year}.csv",
-                      "wta": "https://stats.tennismylife.org/data/{year}_wta.csv"}
-          UA = {"User-Agent": "dropshotverse/0.1 (non-commercial research)"}
+          # Seasonal TML feeds (main tour, ATP challengers, ATP tour qualifying)
+          SEASON_PATTERNS = {
+              "atp": "https://stats.tennismylife.org/data/{year}.csv",
+              "atp_challenger": "https://stats.tennismylife.org/data/{year}_challenger.csv",
+              "atp_quali": "https://stats.tennismylife.org/data/atp_quali/{year}_atp_quali.csv",
+              "wta": "https://stats.tennismylife.org/data/{year}_wta.csv",
+          }
+          ONGOING_URLS = {
+              "atp_ongoing": "https://stats.tennismylife.org/data/ongoing_tourneys.csv",
+              "atp_challenger_ongoing": "https://stats.tennismylife.org/data/challenger_ongoing_tourneys.csv",
+              "wta_ongoing": "https://stats.tennismylife.org/data/wta_ongoing_tourneys.csv",
+          }
+          UA = {"User-Agent": "dropshotverse/0.2 (non-commercial research)"}
           now = _dt.date.today()
 
           def fetch(url):
               return urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60).read()
 
           summary = {}
-          for tour, pattern in PATTERNS.items():
+          for feed, pattern in SEASON_PATTERNS.items():
               year = now.year
               url = pattern.format(year=year)
               try:
@@ -81,35 +87,56 @@ jobs:
                       raise
                   raw = b""
               if now.month == 1 and len(raw) < 10_000:
-                  print(f"::warning::{tour}: {url} is not published yet or still tiny "
+                  print(f"::warning::{feed}: {url} is not published yet or still tiny "
                         f"({len(raw)} bytes); archiving {year - 1} instead")
                   year -= 1
                   url = pattern.format(year=year)
                   raw = fetch(url)
               if len(raw) < 10_000:
-                  sys.exit(f"{tour}: {len(raw)} bytes is too small to be the season "
+                  sys.exit(f"{feed}: {len(raw)} bytes is too small to be the season "
                            f"file; treating as the source going away, not as data")
               d = pd.read_csv(io.BytesIO(raw), low_memory=False)
               need = {"tourney_date", "winner_name", "loser_name", "w_svpt", "w_1stWon"}
               missing = need - set(d.columns)
               if missing:
-                  sys.exit(f"{tour}: columns missing {sorted(missing)}; the schema "
+                  sys.exit(f"{feed}: columns missing {sorted(missing)}; the schema "
                            f"changed and the bridge would break on it")
               dt = pd.to_datetime(d["tourney_date"], format="%Y%m%d", errors="coerce")
               stats = int(d["w_svpt"].notna().sum())
-              open(f"tml_{tour}.csv", "wb").write(raw)
-              summary[tour] = {"season": year, "rows": len(d), "last_match": str(dt.max().date()),
+              open(f"tml_{feed}.csv", "wb").write(raw)
+              summary[feed] = {"season": year, "rows": len(d), "last_match": str(dt.max().date()),
                                "with_serve_stats": stats, "bytes": len(raw)}
-              print(f"{tour}: {len(d):,} rows, last match {dt.max().date()}, "
+              print(f"{feed}: {len(d):,} rows, last match {dt.max().date()}, "
                     f"{stats:,} with serve stats, {len(raw)/1024:.0f} KB")
 
-          # Staleness is normal here, so it warns rather than fails.
+          for feed, url in ONGOING_URLS.items():
+              try:
+                  raw = fetch(url)
+                  d = pd.read_csv(io.BytesIO(raw), low_memory=False)
+                  dt = pd.to_datetime(d["tourney_date"], format="%Y%m%d", errors="coerce") if len(d) else pd.Series(dtype="datetime64[ns]")
+                  open(f"tml_{feed}.csv", "wb").write(raw)
+                  summary[feed] = {"rows": len(d), "last_match": str(dt.max().date()) if dt.notna().any() else None, "bytes": len(raw)}
+                  print(f"{feed}: {len(d):,} rows, last match {summary[feed]['last_match']}")
+              except Exception as exc:
+                  print(f"::warning::{feed}: optional ongoing fetch failed ({exc})")
+
+          # Also snapshot WTA 125K + WTA Tour Qualifying from api.wtatennis.com
+          sys.path.insert(0, "dropshotdata/scripts")
+          import fetch_wta_lower_matches as fwta
+          wta_lower = fwta.fetch_wta_lower_seasons(first_year=2026, today=now)
+          if not wta_lower.empty:
+              wta_lower.to_csv("wta_lower.csv", index=False)
+              dt_w = pd.to_datetime(wta_lower["tourney_date"].astype(str).str.slice(0, 8), format="%Y%m%d", errors="coerce")
+              summary["wta_lower"] = {"rows": len(wta_lower), "last_match": str(dt_w.max().date()), "bytes": Path("wta_lower.csv").stat().st_size}
+              print(f"wta_lower: {len(wta_lower):,} rows, last match {dt_w.max().date()}")
+
           today = now
-          for tour, s in summary.items():
+          for feed in ("atp", "atp_challenger", "wta"):
+              s = summary[feed]
               lag = (today - _dt.date.fromisoformat(s["last_match"])).days
               s["lag_days"] = lag
               if lag > 21:
-                  print(f"::warning::{tour} is {lag} days behind - normal lag is "
+                  print(f"::warning::{feed} is {lag} days behind - normal lag is "
                         f"8-14 days, so this is worth a look")
           json.dump(summary, open("tml_manifest.json", "w"), indent=1)
           PY
@@ -121,13 +148,15 @@ jobs:
           set -euo pipefail
           gh release view "$TAG" >/dev/null 2>&1 || \
             gh release create "$TAG" --title "tennismylife daily archive" --notes \
-              "Daily snapshot of stats.tennismylife.org, the only tour-wide source of serve statistics we have. Kept because Sackmann's repos went 404 mid-project with no warning."
+              "Daily snapshot of stats.tennismylife.org (ATP/WTA main, ATP Challengers, ATP Quali, ongoing) plus api.wtatennis.com WTA 125K/Quali. Kept because Sackmann's repos went 404 mid-project with no warning."
           stamp=$(date -u +%Y%m%d)
-          for f in tml_atp.csv tml_wta.csv tml_manifest.json; do
+          for f in tml_atp.csv tml_atp_challenger.csv tml_atp_quali.csv tml_wta.csv tml_manifest.json; do
             cp "$f" "${f%.*}_$stamp.${f##*.}"
           done
-          # `latest` is overwritten every day; the dated copies accumulate, so a
-          # bad upstream day can always be stepped back from.
-          gh release upload "$TAG" tml_atp.csv tml_wta.csv tml_manifest.json --clobber
-          gh release upload "$TAG" tml_atp_$stamp.csv tml_wta_$stamp.csv tml_manifest_$stamp.json --clobber
+          latest_files=(tml_atp.csv tml_atp_challenger.csv tml_atp_quali.csv tml_wta.csv tml_manifest.json)
+          for opt in tml_atp_ongoing.csv tml_atp_challenger_ongoing.csv tml_wta_ongoing.csv wta_lower.csv; do
+            [ -f "$opt" ] && latest_files+=("$opt")
+          done
+          gh release upload "$TAG" "${latest_files[@]}" --clobber
+          gh release upload "$TAG" tml_atp_$stamp.csv tml_atp_challenger_$stamp.csv tml_atp_quali_$stamp.csv tml_wta_$stamp.csv tml_manifest_$stamp.json --clobber
           echo "uploaded latest plus dated copies for $stamp"
