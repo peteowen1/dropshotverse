@@ -22,7 +22,7 @@ ATP and WTA. Started 2026-08-27.
 | Path | What |
 |---|---|
 | `dropshotdata/scripts/` | the pipeline — Elo, hierarchical point model, XGBoost, simulators, publishers, capture |
-| `dropshotdata/tune_scratch/` | ~100 experiment screens plus the derived inputs the pipeline reads. The research record; most screens are one-shot |
+| `dropshotdata/tune_scratch/` | hundreds of experiment screens plus the derived inputs the pipeline reads. The research record; most screens are one-shot |
 | `dropshotdata/raw/github/` | the frozen Sackmann archive (see below) |
 | `dropshotdata/raw/odds/` | tennis-data.co.uk Pinnacle closing odds, 2018-2026, ATP + WTA |
 | `dropshotdata/raw/usopen/` | point-by-point capture of the 2026 US Open |
@@ -38,7 +38,7 @@ ATP and WTA. Started 2026-08-27.
   models are and what they score. The shipped report's 0.00073 gap is the
   burnt-holdout number; the honest gap is the 2026 forward test's 0.0247
   ([issues/36](../.scratch/dropshot-tennis-engine/issues/36-forward-test-2026.md)).
-- **`issues/`** — 39 numbered tickets, the real detail.
+- **`issues/`**: 42 numbered tickets (07 is split into 07a and 07b), the real detail.
 - **`map.md`** — the charter from 2026-08-27, with a status banner.
 - **`RESUME-beat-elo.md`** — the chase-the-market log. **Stale from round 11
   onward**; it still quotes a 0.0127 gap. Read its banner, not its prose.
@@ -69,7 +69,8 @@ list and the fresh-clone commands: [`dropshotdata/docs/README.md`](../dropshotda
 ## What is live
 
 - **Ratings table**: `ratings-refresh.yml` runs daily at 06:00 UTC, replays
-  Elo with the tennismylife bridge and uploads `tennis/ratings.parquet`.
+  Elo with the tennismylife bridge and uploads `tennis/ratings.parquet`,
+  plus `tennis/v7_ratings.parquet` and `tennis/v7_tourney_cpi.parquet`.
 - **WTA event forecasts**: `event-forecast.yml`, dispatched by hand once an
   event's field is complete, upserts the event into
   `tennis/upcoming_predictions.parquet` on R2.

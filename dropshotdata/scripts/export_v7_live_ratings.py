@@ -68,20 +68,27 @@ SURF_IDX = {"hard": 0, "clay": 1, "grass": 2}
 WTA_CHALL_QUALI_LEVELS = frozenset({"C", "I", "G", "P", "PM", "W"})
 CHALLENGER_TOURNEY_LEVELS = frozenset({"C", "CH", "CHALL", "CHALLENGER"})
 
-# Strictly causal Online Adaptive Kalman hyperparameters (verified in exp_c:
-# WTA 125+Quali -0.0425 LL, p=4.1e-7; closes ATP & WTA lower-tier coverage gap).
+# Strictly causal Online Adaptive Kalman hyperparameters (verified in exp_c & exp_ao27:
+# WTA 125+Quali -0.0428 LL, p=1.9e-7; WTA Main blend -0.00124 LL vs BF Open p=0.045, -0.00095 vs BF Close).
 KALMAN_Q_DAY = 0.00055
 KALMAN_Q_MATCH = 0.008
 KALMAN_P0 = 0.65
 KALMAN_PRIOR_BY_TIER = {"tour": 0.40, "lower": -0.25, "futures": -0.95}
+# OOS-verified WTA Main Tour logit blend weight onto WTA 197k ITF Online Kalman
+# (Tune < 2025-07-01 alpha=0.0872; Untouched holdout >= 2025-07-01: -0.00124 vs BF Open p=0.0448,
+# -0.00095 vs BF Close p=0.099, neutral +0.00002 vs Pinnacle Close with ROI5 +8.16% -> +11.81%).
+WTA_MAIN_KALMAN_BLEND_WEIGHT = 0.08
 
-# Exp A Challenger-only causal fatigue/layoff/retirement logit adjustment
-# (calibrated strictly on Tune < 2025-07-01; zero effect on Main Tour where p=0.34).
+# Exp A / AO27 ATP-Challenger-only causal fatigue/layoff/decayed-retirement logit adjustment
+# (calibrated strictly on Tune < 2025-07-01; zero effect on Main Tour where p=0.34..0.81
+# and zero effect on WTA 125K/Quali where fatigue regressed +0.00136 OOS).
 CHALL_FATIGUE_BETAS = {
     "log_days": -0.0178,
     "matches_7d": -0.0104,
-    "prev_retired": -0.1351,
+    "ret_decay_30d": -0.1351,
+    "prev_3set_recent": -0.0336,
 }
+CHALL_RET_DECAY_TAU_DAYS = 30.0
 CHALL_FATIGUE_MAX_SHIFT = 0.35
 FATIGUE_ROUND_ORDER: dict[str, int] = {
     "Q1": 1, "Q2": 2, "Q3": 3, "Q4": 4, "Q5": 5,
@@ -440,17 +447,63 @@ def compute_matchup_base_spw(
     return float(max(0.48, min(0.74, _sigmoid(_logit(base_env) + w_sr * sr_shift + indoor_lgt))))
 
 
+def compute_kalman_win_logit(
+    r1: dict,
+    r2: dict,
+    surface: str = "Hard",
+    match_date: str | pd.Timestamp | None = None,
+) -> float | None:
+    """Compute exact antisymmetric Online Adaptive Kalman win logit from `kal_mu`/`kal_var`/`kal_surf_*`.
+
+    Returns `None` if either player lacks finite `kal_mu` or `kal_var` so synthetic minimal
+    test dicts without Kalman fields behave identically to prior versions.
+    """
+    m1 = _f(r1.get("kal_mu"), float("nan"))
+    m2 = _f(r2.get("kal_mu"), float("nan"))
+    v1 = _f(r1.get("kal_var"), float("nan"))
+    v2 = _f(r2.get("kal_var"), float("nan"))
+    if not (math.isfinite(m1) and math.isfinite(m2) and math.isfinite(v1) and math.isfinite(v2)):
+        return None
+    s_key = str(surface or "Hard").lower()
+    if s_key not in ("hard", "clay", "grass"):
+        s_key = "hard"
+    m_ts = pd.to_datetime(match_date, errors="coerce") if match_date is not None else pd.NaT
+    if pd.notna(m_ts) and getattr(m_ts, "tzinfo", None) is not None:
+        m_ts = m_ts.tz_localize(None)
+
+    def _proj_var(r: dict, v_base: float) -> float:
+        asof = pd.to_datetime(r.get("ratings_as_of"), errors="coerce")
+        if pd.notna(asof) and getattr(asof, "tzinfo", None) is not None:
+            asof = asof.tz_localize(None)
+        dt = max(0.0, float((m_ts - asof).days)) if (pd.notna(m_ts) and pd.notna(asof)) else 0.0
+        return min(1.20, max(0.015, v_base) + KALMAN_Q_DAY * dt) + KALMAN_Q_MATCH
+
+    p1 = _proj_var(r1, v1)
+    p2 = _proj_var(r2, v2)
+    sw1 = _f(r1.get(f"kal_surf_{s_key}"), 0.0)
+    sw2 = _f(r2.get(f"kal_surf_{s_key}"), 0.0)
+    eta = (m1 - m2) + 0.35 * (sw1 - sw2)
+    atten = 1.0 / math.sqrt(1.0 + (math.pi / 8.0) * (p1 + p2))
+    return float(max(-20.0, min(20.0, eta * atten)))
+
+
 def compute_challenger_fatigue_logit_shift(
     r1: dict,
     r2: dict,
+    tour: str = "atp",
     tourney_level: str = "A",
     match_date: str | pd.Timestamp | None = None,
 ) -> float:
-    """Apply Tune-calibrated Exp A Challenger-only causal fatigue/layoff/retirement logit shift.
+    """Apply Tune-calibrated Exp A ATP-Challenger-only causal fatigue/layoff/decayed-retirement shift.
 
-    Zero effect on Main Tour (tourney_level not in CHALLENGER_TOURNEY_LEVELS), where Exp A
-    holdout lift was null (p=0.34). Guaranteed antisymmetric under P1 <-> P2 swap.
+    Zero effect on Main Tour (tourney_level not in CHALLENGER_TOURNEY_LEVELS, where holdout lift
+    was null p=0.34..0.81) and zero effect on WTA 125K/Quali (where fatigue regressed +0.00136 OOS).
+    Decays `prev_retired` exponentially with `tau=30d` so old retirements cleanly fade to zero,
+    and includes acute recent deciding-set load (`prev_match_3set` within 3 days).
+    Guaranteed antisymmetric under P1 <-> P2 swap.
     """
+    if str(tour or "").strip().lower() != "atp":
+        return 0.0
     if str(tourney_level or "").strip().upper() not in CHALLENGER_TOURNEY_LEVELS:
         return 0.0
 
@@ -458,7 +511,7 @@ def compute_challenger_fatigue_logit_shift(
     if pd.notna(m_ts) and getattr(m_ts, "tzinfo", None) is not None:
         m_ts = m_ts.tz_localize(None)
 
-    def _extract(r: dict) -> tuple[float, float, float]:
+    def _extract(r: dict) -> tuple[float, float, float, float]:
         asof = pd.to_datetime(r.get("ratings_as_of"), errors="coerce")
         if pd.notna(asof) and getattr(asof, "tzinfo", None) is not None:
             asof = asof.tz_localize(None)
@@ -479,14 +532,17 @@ def compute_challenger_fatigue_logit_shift(
         m7_raw = max(0.0, _f(r.get("matches_7d"), 0.0))
         m7 = 0.0 if dt > 7.0 else m7_raw
         prev_ret = 1.0 if _f(r.get("prev_retired"), 0.0) >= 0.5 else 0.0
-        return d_last, m7, prev_ret
+        ret_dec = prev_ret * math.exp(-d_last / CHALL_RET_DECAY_TAU_DAYS) if d_last <= 180.0 else 0.0
+        prev_3s = 1.0 if (_f(r.get("prev_match_3set"), 0.0) >= 0.5 and d_last <= 3.0) else 0.0
+        return d_last, m7, ret_dec, prev_3s
 
-    d1, m1, ret1 = _extract(r1)
-    d2, m2, ret2 = _extract(r2)
+    d1, m1, ret1, s3_1 = _extract(r1)
+    d2, m2, ret2, s3_2 = _extract(r2)
     shift = (
         CHALL_FATIGUE_BETAS["log_days"] * (math.log1p(d1) - math.log1p(d2))
         + CHALL_FATIGUE_BETAS["matches_7d"] * (m1 - m2)
-        + CHALL_FATIGUE_BETAS["prev_retired"] * (ret1 - ret2)
+        + CHALL_FATIGUE_BETAS["ret_decay_30d"] * (ret1 - ret2)
+        + CHALL_FATIGUE_BETAS["prev_3set_recent"] * (s3_1 - s3_2)
     )
     return float(max(-CHALL_FATIGUE_MAX_SHIFT, min(CHALL_FATIGUE_MAX_SHIFT, shift)))
 
@@ -545,8 +601,16 @@ def price_v7_matchup(
         p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid(eta)))
         engine = "ridge_bt_v71"
 
+    wta_kal_blend_used = False
+    if engine == "r1_l2_lean" and t_key == "wta":
+        kal_lgt = compute_kalman_win_logit(r1, r2, surface=s_key, match_date=match_date)
+        if kal_lgt is not None:
+            w_k = WTA_MAIN_KALMAN_BLEND_WEIGHT
+            p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid((1.0 - w_k) * _logit(p_win_1) + w_k * kal_lgt)))
+            wta_kal_blend_used = True
+
     chall_fatigue_shift = compute_challenger_fatigue_logit_shift(
-        r1, r2, tourney_level=tourney_level, match_date=match_date
+        r1, r2, tour=t_key, tourney_level=tourney_level, match_date=match_date
     )
     if chall_fatigue_shift != 0.0:
         p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid(_logit(p_win_1) + chall_fatigue_shift)))
@@ -569,6 +633,7 @@ def price_v7_matchup(
         "base_spw": float(base_spw),
         "p_win_1": float(p_win_1),
         "p_win_2": float(1.0 - p_win_1),
+        "wta_kalman_blend_applied": bool(wta_kal_blend_used),
         "challenger_fatigue_logit_shift": float(chall_fatigue_shift),
         "exp_total_games": float(sb["exp_total_games"].iloc[0]),
         "p_tiebreak_match": float(sb["p_tiebreak_match"].iloc[0]),
@@ -885,7 +950,9 @@ def _compute_causal_fatigue_states(
 
         last_d: dict[str, int] = {}
         prev_ret: dict[str, int] = {}
+        prev_3s: dict[str, int] = {}
         m7_cnt: dict[str, int] = {}
+        bos = pd.to_numeric(sub["best_of"], errors="coerce").fillna(3).astype(int).values if "best_of" in sub.columns else np.full(len(sub), 3, dtype=int)
 
         for i in range(len(sub)):
             d = int(dts[i])
@@ -893,6 +960,8 @@ def _compute_causal_fatigue_states(
             s_up = scores[i]
             is_wo = ("W/O" in s_up) or ("DEF" in s_up) or ("UNP" in s_up) or ("WALKOVER" in s_up)
             is_ret = ("RET" in s_up) or ("ABD" in s_up)
+            n_sets = sum(1 for tok in s_up.split() if "-" in tok and tok[0].isdigit())
+            is_dec = (not is_wo) and (not is_ret) and ((bos[i] == 5 and n_sets >= 5) or (bos[i] != 5 and n_sets >= 3))
             gap = asof_days - d
             if not is_wo and 0 <= gap <= 7:
                 m7_cnt[w] = m7_cnt.get(w, 0) + 1
@@ -901,12 +970,15 @@ def _compute_causal_fatigue_states(
             last_d[l] = d
             prev_ret[w] = 0
             prev_ret[l] = 1 if (is_ret or is_wo) else 0
+            prev_3s[w] = 1 if is_dec else 0
+            prev_3s[l] = 1 if is_dec else 0
 
         for uid, ld in last_d.items():
             states[uid] = {
                 "days_since_last": round(min(365.0, float(max(0, asof_days - ld))), 1),
                 "matches_7d": int(m7_cnt.get(uid, 0)),
                 "prev_retired": int(prev_ret.get(uid, 0)),
+                "prev_match_3set": int(prev_3s.get(uid, 0)),
             }
     return states
 
@@ -996,10 +1068,11 @@ def build_v7_ratings_table(
                 "kal_surf_hard": float(ks.get("kal_surf_hard", 0.0)),
                 "kal_surf_clay": float(ks.get("kal_surf_clay", 0.0)),
                 "kal_surf_grass": float(ks.get("kal_surf_grass", 0.0)),
-                # Exp A strictly causal fatigue/layoff/retirement state
+                # Exp A / AO27 strictly causal fatigue/layoff/retirement state
                 "days_since_last": float(fs.get("days_since_last", 21.0)),
                 "matches_7d": int(fs.get("matches_7d", 0)),
                 "prev_retired": int(fs.get("prev_retired", 0)),
+                "prev_match_3set": int(fs.get("prev_match_3set", 0)),
                 # Rich R1_L2_Offset_Lean player state
                 "elo_overall": rs.get("elo_overall"),
                 "elo_hard": rs.get("elo_hard", rs.get("elo_overall")),

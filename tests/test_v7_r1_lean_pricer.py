@@ -211,7 +211,7 @@ def test_kalman_and_causal_fatigue_columns_in_v7_ratings_table(tmp_path, monkeyp
     completed = raw[~raw["score"].str.contains("RET")].reset_index(drop=True)
     tbl = ev7.build_v7_ratings_table(completed, raw_matches=raw)
 
-    for col in ("kal_mu", "kal_var", "kal_surf_hard", "kal_surf_clay", "kal_surf_grass", "days_since_last", "matches_7d", "prev_retired"):
+    for col in ("kal_mu", "kal_var", "kal_surf_hard", "kal_surf_clay", "kal_surf_grass", "days_since_last", "matches_7d", "prev_retired", "prev_match_3set"):
         assert col in tbl.columns
         assert tbl[col].notna().all(), f"NaN detected in {col}"
 
@@ -234,26 +234,83 @@ def test_challenger_fatigue_adjustment_and_main_tour_noop() -> None:
         "days_since_last": 2.0,
         "matches_7d": 1,
         "prev_retired": 0,
+        "prev_match_3set": 0,
     }
-    retired_rusty = {
+    retired_recent = {
         "ridge_bt_overall": 0.30,
         "ridge_bt_hard": 0.0,
         "ridge_bt_var": 0.03,
-        "days_since_last": 45.0,
+        "days_since_last": 5.0,
         "matches_7d": 5,
         "prev_retired": 1,
+        "prev_match_3set": 0,
+    }
+    retired_stale = {
+        "ridge_bt_overall": 0.30,
+        "ridge_bt_hard": 0.0,
+        "ridge_bt_var": 0.03,
+        "days_since_last": 185.0,
+        "matches_7d": 0,
+        "prev_retired": 1,
+        "prev_match_3set": 0,
+    }
+    tired_3set = {
+        "ridge_bt_overall": 0.30,
+        "ridge_bt_hard": 0.0,
+        "ridge_bt_var": 0.03,
+        "days_since_last": 1.0,
+        "matches_7d": 1,
+        "prev_retired": 0,
+        "prev_match_3set": 1,
     }
 
-    # Challenger ('C'): fresh player gets positive edge over rusty/tired/previously-retired player, exact antisymmetry
-    c_ab = ev7.price_v7_matchup(fresh, retired_rusty, tour="atp", surface="Hard", best_of=3, tourney_level="C")
-    c_ba = ev7.price_v7_matchup(retired_rusty, fresh, tour="atp", surface="Hard", best_of=3, tourney_level="C")
-    assert c_ab["challenger_fatigue_logit_shift"] > 0.15
+    # ATP Challenger ('C'): fresh player gets positive edge over recently retired/tired player, exact antisymmetry
+    c_ab = ev7.price_v7_matchup(fresh, retired_recent, tour="atp", surface="Hard", best_of=3, tourney_level="C")
+    c_ba = ev7.price_v7_matchup(retired_recent, fresh, tour="atp", surface="Hard", best_of=3, tourney_level="C")
+    assert c_ab["challenger_fatigue_logit_shift"] > 0.14
     assert c_ab["p_win_1"] > 0.53
     assert abs(c_ab["p_win_1"] + c_ba["p_win_1"] - 1.0) < 1e-12
     assert abs(c_ab["challenger_fatigue_logit_shift"] + c_ba["challenger_fatigue_logit_shift"]) < 1e-12
 
+    # Retirement penalty decays with time: 185d stale retirement does not apply full retirement penalty
+    c_stale = ev7.compute_challenger_fatigue_logit_shift(fresh, retired_stale, tour="atp", tourney_level="C")
+    assert 0.0 < c_stale < c_ab["challenger_fatigue_logit_shift"]
+
+    # Acute deciding-set penalty applies when d_last <= 3d
+    c_3s = ev7.compute_challenger_fatigue_logit_shift(fresh, tired_3set, tour="atp", tourney_level="C")
+    assert c_3s > 0.02
+
+    # WTA 125K ('C'): guaranteed no-op (OOS holdout showed +0.00136 regression on WTA 125K+Quali)
+    w_125 = ev7.price_v7_matchup(fresh, retired_recent, tour="wta", surface="Hard", best_of=3, tourney_level="C")
+    assert w_125["challenger_fatigue_logit_shift"] == 0.0
+    assert abs(w_125["p_win_1"] - 0.5) < 1e-12
+
     # Main Tour ('A', 'M', 'G', 'I'): guaranteed exact no-op (zero shift, p_win_1 == 0.50)
     for lvl in ("A", "M", "G", "I"):
-        m_ab = ev7.price_v7_matchup(fresh, retired_rusty, tour="atp", surface="Hard", best_of=3, tourney_level=lvl)
+        m_ab = ev7.price_v7_matchup(fresh, retired_recent, tour="atp", surface="Hard", best_of=3, tourney_level=lvl)
         assert m_ab["challenger_fatigue_logit_shift"] == 0.0
         assert abs(m_ab["p_win_1"] - 0.5) < 1e-12
+
+
+def test_wta_main_kalman_blend_antisymmetry_and_atp_noop() -> None:
+    p1 = _sample_player(2200.0, 0.45, 22.0, 3200.0)
+    p2 = _sample_player(2100.0, 0.25, 25.0, 1800.0)
+    p1["tour"] = "wta"
+    p2["tour"] = "wta"
+    # Give P1 a stronger ITF+Kalman rating so blend moves p_win_1 upward
+    p1_k = dict(p1, kal_mu=1.40, kal_var=0.05, kal_surf_hard=0.15)
+    p2_k = dict(p2, kal_mu=0.20, kal_var=0.06, kal_surf_hard=-0.05)
+
+    r_no_kal = ev7.price_v7_matchup(p1, p2, tour="wta", surface="Hard", best_of=3, tourney_level="P", match_date="2027-01-20")
+    r_ab = ev7.price_v7_matchup(p1_k, p2_k, tour="wta", surface="Hard", best_of=3, tourney_level="P", match_date="2027-01-20")
+    r_ba = ev7.price_v7_matchup(p2_k, p1_k, tour="wta", surface="Hard", best_of=3, tourney_level="P", match_date="2027-01-20")
+
+    assert r_no_kal["wta_kalman_blend_applied"] is False
+    if r_ab["engine"] == "r1_l2_lean":
+        assert r_ab["wta_kalman_blend_applied"] is True
+        assert abs(r_ab["p_win_1"] - r_no_kal["p_win_1"]) > 1e-4
+    assert abs(r_ab["p_win_1"] + r_ba["p_win_1"] - 1.0) < 1e-12
+
+    # ATP Main Tour does not apply WTA Kalman blend
+    r_atp = ev7.price_v7_matchup(p1_k, p2_k, tour="atp", surface="Hard", best_of=3, tourney_level="A", match_date="2027-01-20")
+    assert r_atp["wta_kalman_blend_applied"] is False
