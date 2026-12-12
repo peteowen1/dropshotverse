@@ -429,3 +429,83 @@ def test_v7_ratings_table_includes_data_freshness_column(tmp_path, monkeypatch) 
     assert fresh["atp_lower"] == "2026-12-07"
     assert fresh["wta_tour"] == "2026-11-22"
     assert fresh["wta_lower"] == "2026-12-06"
+
+
+def test_wta_lower_tier_and_fallback_kalman_blend_antisymmetry() -> None:
+    """WTA 125K/Quali uses WTA_LOWER_KALMAN_BLEND_WEIGHT (0.70) and fallback uses 0.93 with exact symmetry."""
+    # Fallback path (no elo_overall -> engine='ridge_bt_v71') with strong Kalman advantage for P1
+    r1_fb = {
+        "ridge_bt_overall": 0.0,
+        "ridge_bt_hard": 0.0,
+        "ridge_bt_fast_delta": 0.0,
+        "ridge_bt_var": 0.08,
+        "kal_mu": 1.20,
+        "kal_var": 0.12,
+        "kal_surf_hard": 0.10,
+        "ratings_as_of": "2026-12-06",
+    }
+    r2_fb = {
+        "ridge_bt_overall": 0.0,
+        "ridge_bt_hard": 0.0,
+        "ridge_bt_fast_delta": 0.0,
+        "ridge_bt_var": 0.08,
+        "kal_mu": -0.60,
+        "kal_var": 0.15,
+        "kal_surf_hard": -0.05,
+        "ratings_as_of": "2026-12-06",
+    }
+    pr_f = ev7.price_v7_matchup(r1_fb, r2_fb, tour="wta", surface="Hard", tourney_level="C", match_date="2026-12-08")
+    pr_r = ev7.price_v7_matchup(r2_fb, r1_fb, tour="wta", surface="Hard", tourney_level="C", match_date="2026-12-08")
+    assert pr_f["engine"] == "ridge_bt_v71"
+    assert pr_f["wta_kalman_blend_applied"] is True
+    assert pr_f["p_win_1"] > 0.70  # Driven by WTA ITF Kalman (0.93 weight), not flat 0.50 Ridge
+    assert abs((pr_f["p_win_1"] + pr_r["p_win_1"]) - 1.0) < 1e-12
+
+    # ATP fallback must NOT apply WTA Kalman blend
+    pr_atp = ev7.price_v7_matchup(r1_fb, r2_fb, tour="atp", surface="Hard", tourney_level="C", match_date="2026-12-08")
+    assert pr_atp["wta_kalman_blend_applied"] is False
+    assert abs(pr_atp["p_win_1"] - 0.50) < 1e-9
+
+    # Rich path: WTA 125K ('C') / Quali ('Q') must weight Kalman more strongly than WTA Main ('A')
+    r1_rich = _sample_player(1850.0, 0.10, 22.0, 400.0)
+    r1_rich.update({"tour": "wta", "kal_mu": 1.40, "kal_var": 0.10, "kal_surf_hard": 0.05})
+    r2_rich = _sample_player(1850.0, 0.10, 22.0, 400.0)
+    r2_rich.update({"tour": "wta", "kal_mu": -0.80, "kal_var": 0.10, "kal_surf_hard": -0.05})
+    p_main = ev7.price_v7_matchup(r1_rich, r2_rich, tour="wta", surface="Hard", tourney_level="A", match_date="2026-12-08")
+    p_125 = ev7.price_v7_matchup(r1_rich, r2_rich, tour="wta", surface="Hard", tourney_level="C", match_date="2026-12-08")
+    p_125_rev = ev7.price_v7_matchup(r2_rich, r1_rich, tour="wta", surface="Hard", tourney_level="C", match_date="2026-12-08")
+    assert p_main["wta_kalman_blend_applied"] is True
+    assert p_125["wta_kalman_blend_applied"] is True
+    assert p_125["p_win_1"] > p_main["p_win_1"] + 0.10
+    assert abs((p_125["p_win_1"] + p_125_rev["p_win_1"]) - 1.0) < 1e-12
+
+
+def test_v7_ratings_never_fabricates_days_since_last_21_for_inactive_players(tmp_path, monkeypatch) -> None:
+    """Players inactive 401-545 days must carry true days_since_last (capped at 365), NEVER fabricated 21.0."""
+    import pandas as pd
+
+    monkeypatch.setattr(ev7, "DD", tmp_path / "empty_dd")
+    monkeypatch.setattr(ev7, "SCRATCH_DIR", tmp_path / "empty_scratch")
+    raw = pd.DataFrame({
+        "tour": ["wta", "wta"],
+        "tourney_date": [20250825, 20261206],
+        "date": pd.to_datetime(["2025-08-25", "2026-12-06"]),
+        "surface": ["Hard", "Hard"],
+        "level_file": ["tour", "tour"],
+        "tourney_level": ["G", "P"],
+        "best_of": [3, 3],
+        "round": ["R64", "F"],
+        "score": ["6-4 6-3", "6-2 6-4"],
+        "winner_id": [201, 203],
+        "loser_id": [202, 204],
+        "winner_uid": ["wta:201", "wta:203"],
+        "loser_uid": ["wta:202", "wta:204"],
+        "winner_name": ["Inactive Star", "Active One"],
+        "loser_name": ["Inactive Two", "Active Two"],
+    })
+    tbl = ev7.build_v7_ratings_table(raw, raw_matches=raw).set_index("player_id")
+    # 2025-08-25 to 2026-12-06 is 468 days -> capped at 365.0, NEVER 21.0!
+    assert tbl.loc["wta:201", "days_since_last"] == 365.0
+    assert tbl.loc["wta:202", "days_since_last"] == 365.0
+    assert tbl.loc["wta:203", "days_since_last"] == 0.0
+    assert tbl.loc["wta:204", "days_since_last"] == 0.0

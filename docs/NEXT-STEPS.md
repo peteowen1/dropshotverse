@@ -3,7 +3,13 @@
 > Living queue. Sessions update this when they finish work (rule in `C:\dev\CLAUDE.md`).
 > Decision log: [DECISIONS.md](DECISIONS.md) · Vault map: [HOME.md](HOME.md) ·
 > Rolled-off narrative: [backlog/](backlog/)
-> Last updated: **2026-12-10.**
+> Last updated: **2026-12-12.**
+>
+> **Session update (2026-12-12, D-66):**
+> - **Fixed `days_since_last = 21.0` fabrication bug** in `export_v7_live_ratings.py` (1,440 inactive players across 401-545d lookback gap now carry true `days_since_last` capped at 365.0; hard `stale_fab == 0` anchor added).
+> - **Wired WTA 197k ITF Kalman into WTA Lower-Tier (`tourney_level in {'C','Q'}` at `w = 0.70`) and Fallback (`ridge_bt_v71` at `w = 0.93`)** inside `price_v7_matchup()`: untouched holdout (`n = 1,013` Close / `n = 837` Open, 0 mismatches) cuts fallback LL `-0.02349` Close (`p = 0.000381`) and `-0.01639` Open (`p = 0.0240`).
+> - **Completed ATP Bo5 (`n = 88`, Holdout `n = 47`), ATP Bo3 (`n = 305`), and WTA Bo3 (`n = 281`) 2D-GH Set Betting audit:** shipped `v7.2` stands; Hold/Break + TB skew, altitude residual beyond CPI, and 10-pt Bo5 deciding tiebreak were all null on untouched holdout and not shipped.
+> - **Pending 1-line hook in `C:\dev\betting` (`build_value_sheets.py` / `price_tennis_multibookie.py`):** allow `kal_var <= 0.55` & `dsl <= 150` in `tennis_rating_fresh()` so rising WTA ITF/125K players (currently 11.8% of H2 2026 WTA 125K/Quali matches dropped by `eff_matches < 6` / `n_prior < 10`) flow into Tab 2 cleanly.
 >
 > **Audit update (2026-12-10, D-64):**
 > - **v7 physics-offset head (`R1_v7_Lean`) did NOT clear the 0.002 charter bar:** delta over v6 is `-0.00013` LL (95% CI spans zero) and trails Base on 2026 Betfair (`n = 983`). Verified full-sample gaps (model minus close): Pinnacle `+0.0052` (`n = 23,584`, CI `[+0.0035, +0.0069]`), Betfair 2023-26 `+0.0073` (`n = 5,008`, CI `[+0.0039, +0.0109]`), Betfair 2026 5pp ROI `-2.81%` (`n = 983`, CI `[-15.67%, +10.53%]`).

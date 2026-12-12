@@ -67,6 +67,7 @@ SURF_IDX = {"hard": 0, "clay": 1, "grass": 2}
 
 WTA_CHALL_QUALI_LEVELS = frozenset({"C", "I", "G", "P", "PM", "W"})
 CHALLENGER_TOURNEY_LEVELS = frozenset({"C", "CH", "CHALL", "CHALLENGER"})
+WTA_LOWER_PRICING_LEVELS = frozenset({"C", "CH", "CHALL", "CHALLENGER", "Q", "QUALI", "QUALIFYING"})
 
 # Strictly causal Online Adaptive Kalman hyperparameters (verified in exp_c & exp_ao27:
 # WTA 125+Quali -0.0428 LL, p=1.9e-7; WTA Main blend -0.00124 LL vs BF Open p=0.045, -0.00095 vs BF Close).
@@ -74,10 +75,14 @@ KALMAN_Q_DAY = 0.00055
 KALMAN_Q_MATCH = 0.008
 KALMAN_P0 = 0.65
 KALMAN_PRIOR_BY_TIER = {"tour": 0.40, "lower": -0.25, "futures": -0.95}
-# OOS-verified WTA Main Tour logit blend weight onto WTA 197k ITF Online Kalman
-# (Tune < 2025-07-01 alpha=0.0872; Untouched holdout >= 2025-07-01: -0.00124 vs BF Open p=0.0448,
-# -0.00095 vs BF Close p=0.099, neutral +0.00002 vs Pinnacle Close with ROI5 +8.16% -> +11.81%).
+# OOS-verified WTA logit blend weights onto WTA 197k ITF Online Kalman (strictly Tune < 2025-07-01):
+#   - Main Tour (r1_l2_lean): alpha=0.08 (-0.00124 LL vs BF Open p=0.0448, -0.00095 vs BF Close)
+#   - WTA 125K / Qualifying (r1_l2_lean, tourney_level in C/Q): alpha=0.70 (Tune opt 0.709; Holdout -0.00125 LL)
+#   - WTA Fallback (ridge_bt_v71 when rich Elo/bundle absent): alpha=0.93 (Tune opt 0.934; Holdout n=1,013
+#     -0.02349 LL Close p=0.000381, -0.01639 LL Open p=0.0240; WTA 125K Open -0.00124 vs BF Open, ROI5 +10.04%)
 WTA_MAIN_KALMAN_BLEND_WEIGHT = 0.08
+WTA_LOWER_KALMAN_BLEND_WEIGHT = 0.70
+WTA_FALLBACK_KALMAN_BLEND_WEIGHT = 0.93
 
 # Exp A / AO27 ATP-Challenger-only causal fatigue/layoff/decayed-retirement logit adjustment
 # (calibrated strictly on Tune < 2025-07-01; zero effect on Main Tour where p=0.34..0.81
@@ -602,10 +607,14 @@ def price_v7_matchup(
         engine = "ridge_bt_v71"
 
     wta_kal_blend_used = False
-    if engine == "r1_l2_lean" and t_key == "wta":
+    if t_key == "wta":
         kal_lgt = compute_kalman_win_logit(r1, r2, surface=s_key, match_date=match_date)
         if kal_lgt is not None:
-            w_k = WTA_MAIN_KALMAN_BLEND_WEIGHT
+            tl_up = str(tourney_level or "").strip().upper()
+            if engine == "r1_l2_lean":
+                w_k = WTA_LOWER_KALMAN_BLEND_WEIGHT if tl_up in WTA_LOWER_PRICING_LEVELS else WTA_MAIN_KALMAN_BLEND_WEIGHT
+            else:
+                w_k = WTA_FALLBACK_KALMAN_BLEND_WEIGHT
             p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid((1.0 - w_k) * _logit(p_win_1) + w_k * kal_lgt)))
             wta_kal_blend_used = True
 
@@ -988,7 +997,8 @@ def _compute_causal_fatigue_states(
 
     states: dict[str, dict[str, float | int]] = {}
     for tour, asof_ts in as_of_by_tour.items():
-        cut = asof_ts - pd.Timedelta(days=400)
+        # Must cover >= the 545-day active-player export window so inactive players never fall back to a fabricated default
+        cut = asof_ts - pd.Timedelta(days=600)
         sub = df[(df["tour"].astype(str).str.lower() == tour) & (df["_dt"] >= cut) & (df["_dt"] <= asof_ts)].copy()
         if sub.empty:
             continue
@@ -1111,6 +1121,17 @@ def build_v7_ratings_table(
             ks = kal_states.get(uid) or {}
             fs = fatigue_states.get(uid) or {}
             si = sr_p2i.get(uid)
+            last_dt_resolved = max(
+                [d for d in (rs.get("last_match_date"), fs.get("last_match_date")) if isinstance(d, str)],
+                default=None,
+            )
+            if "days_since_last" in fs:
+                dsl_val = float(fs["days_since_last"])
+            elif last_dt_resolved is not None:
+                lmd_ts = pd.to_datetime(last_dt_resolved, errors="coerce")
+                dsl_val = round(min(365.0, max(0.0, float((as_of_ts - lmd_ts).days))), 1) if pd.notna(lmd_ts) else 365.0
+            else:
+                dsl_val = 365.0
             rec_out: dict[str, Any] = {
                 "player_id": uid,
                 "player_name": uid2name.get(uid, uid),
@@ -1134,8 +1155,8 @@ def build_v7_ratings_table(
                 "kal_surf_hard": float(ks.get("kal_surf_hard", 0.0)),
                 "kal_surf_clay": float(ks.get("kal_surf_clay", 0.0)),
                 "kal_surf_grass": float(ks.get("kal_surf_grass", 0.0)),
-                # Exp A / AO27 strictly causal fatigue/layoff/retirement state
-                "days_since_last": float(fs.get("days_since_last", 21.0)),
+                # Exp A / AO27 strictly causal fatigue/layoff/retirement state (never fabricated to 21.0)
+                "days_since_last": dsl_val,
                 "matches_7d": int(fs.get("matches_7d", 0)),
                 "prev_retired": int(fs.get("prev_retired", 0)),
                 "prev_match_3set": int(fs.get("prev_match_3set", 0)),
@@ -1147,10 +1168,7 @@ def build_v7_ratings_table(
                 "set_elo": rs.get("set_elo"),
                 "game_elo": rs.get("game_elo"),
                 "n_prior": rs.get("n_prior"),
-                "last_match_date": max(
-                    [d for d in (rs.get("last_match_date"), fs.get("last_match_date")) if isinstance(d, str)],
-                    default=None,
-                ),
+                "last_match_date": last_dt_resolved,
                 "recent_load_tau21": round(float(rs.get("recent_load_tau21", 0.0)), 3),
                 "serve_form": rs.get("serve_form"),
                 "return_form": rs.get("return_form"),
@@ -1390,7 +1408,13 @@ def main() -> None:
         fat_nan = int(sub["days_since_last"].isna().sum() + sub["matches_7d"].isna().sum() + sub["prev_retired"].isna().sum())
         if kal_nan > 0 or fat_nan > 0:
             raise SystemExit(f"v7_ratings NaN FAIL: {tour} kal_nan={kal_nan}, fat_nan={fat_nan}")
-        print(f"  [{tour.upper()}] {len(sub):,} active players (as of {sub['ratings_as_of'].iloc[0]}, Elo cov={100*elo_cov:.1f}%, kal_nan=0, fat_nan=0). Top 5:")
+        asof_s = pd.to_datetime(sub["ratings_as_of"], errors="coerce")
+        lmd_s = pd.to_datetime(sub["last_match_date"], errors="coerce")
+        real_dsl = (asof_s - lmd_s).dt.days
+        stale_fab = int(((sub["days_since_last"] < 30.0) & (real_dsl > 45)).sum())
+        if stale_fab > 0:
+            raise SystemExit(f"v7_ratings days_since_last fabrication FAIL: {tour} stale_fab={stale_fab}")
+        print(f"  [{tour.upper()}] {len(sub):,} active players (as of {sub['ratings_as_of'].iloc[0]}, Elo cov={100*elo_cov:.1f}%, kal_nan=0, fat_nan=0, stale_fab=0). Top 5:")
         print(sub[["player_name", "ridge_bt_overall", "kal_mu", "kal_var", "elo_overall", "days_since_last", "matches_7d", "prev_retired"]].head(5).to_string(index=False))
 
     BLOG_DIR.mkdir(parents=True, exist_ok=True)
