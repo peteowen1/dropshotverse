@@ -29,6 +29,7 @@ import pandas as pd
 import os
 
 import _common
+import age_decay_projection as adp
 SURFACE_OWN_EXPECTATION = os.environ.get("DSV_SURFACE_OWN_EXPECTATION", "1") != "0"
 ARCHIVE = _common.RAW / "github"
 EVAL_YEARS = (2024, 2025)
@@ -114,32 +115,66 @@ def k_factor(n: int) -> float:
     return max(K_MIN, K_BASE / ((n + 5) ** K_SHAPE))
 
 
-def layoff_decay(rating: float, days_gap: float, decay: float = 0.3) -> float:
-    """Smooth asymptotic layoff decay toward START (1500) with no hard cap.
+def layoff_decay(
+    rating: float,
+    days_gap: float,
+    decay: float = 0.3,
+    *,
+    tour: str = "atp",
+    age_last: float | None = None,
+    age_now: float | None = None,
+    mode: str = adp.DEFAULT_MODE,
+    zero_drift: bool = True,
+) -> float:
+    """Hybrid layoff decay + longitudinal concave age curve projection (`M6`/`M7`).
 
-    Absences up to LAYOFF_GRACE (120d: offseason / normal 2-4 month injury) incur
-    zero decay; longer layoffs revert asymptotically toward START via
-    exp(-decay * ((days_gap - LAYOFF_GRACE) / LAYOFF_PERIOD) ** LAYOFF_POWER).
+    Preserves `decay <= 0.0` as an exact no-op for ablations. When `decay > 0.0`,
+    delegates to `age_decay_projection.project_elo_as_of` using Tune-fitted
+    parameters (ATP peak 28.9, WTA peak 30.1), all-surface `days_gap`, graceful
+    missing-DOB fallback (`delta_age = 0.0`), and bounded asymptotic floor.
     """
-    if decay <= 0.0 or days_gap <= LAYOFF_GRACE:
+    if decay <= 0.0 or days_gap <= 0.0:
         return float(rating)
-    u = (float(days_gap) - LAYOFF_GRACE) / LAYOFF_PERIOD
-    keep = math.exp(-float(decay) * (u ** LAYOFF_POWER))
-    return START + (float(rating) - START) * keep
+    return adp.project_elo_as_of(
+        float(rating),
+        float(days_gap),
+        tour=tour,
+        age_last=age_last,
+        age_now=age_now,
+        mode=mode,
+        zero_drift=zero_drift,
+    )
 
 
-def run_elo_raw(df: pd.DataFrame, blend: float, decay: float):
+def run_elo_raw(
+    df: pd.DataFrame,
+    blend: float,
+    decay: float,
+    dob_days: dict[str, int] | None = None,
+    mode: str = adp.DEFAULT_MODE,
+):
     """Same as elo_baseline.run_elo() but ALSO records the four pre-match raw
     ratings (winner-overall, loser-overall, winner-surface, loser-surface) so
-    overall-diff and surface-diff can be built separately downstream."""
+    overall-diff and surface-diff can be built separately downstream.
+
+    Applies M6/M7 hybrid layoff decay + zero-drift longitudinal concave age curve
+    using each player's all-surface last match date (`last_all`) for both overall
+    and surface Elo, with graceful `delta_age = 0.0` fallback when DOB is absent.
+    """
     overall: dict[str, float] = {}
     surf: dict[tuple[str, str], float] = {}
     n_all: dict[str, int] = {}
     n_surf: dict[tuple[str, str], int] = {}
     last_all: dict[str, int] = {}
-    last_surf: dict[tuple[str, str], int] = {}
+    last_age: dict[str, float] = {}
+
+    if dob_days is None and decay > 0.0:
+        dob_days = adp.load_dob_days_map(ARCHIVE)
+    elif dob_days is None:
+        dob_days = {}
 
     days = (df["date"] - pd.Timestamp("1970-01-01")).dt.days.values
+    tours = df["tour"].astype(str).str.lower().values if "tour" in df.columns else np.full(len(df), "atp")
 
     n = len(df)
     preds = np.empty(n)
@@ -148,19 +183,62 @@ def run_elo_raw(df: pd.DataFrame, blend: float, decay: float):
     nw_arr = np.empty(n, dtype=np.int64); nl_arr = np.empty(n, dtype=np.int64)
     nsw_arr = np.empty(n, dtype=np.int64); nsl_arr = np.empty(n, dtype=np.int64)
 
-    for idx, (w, l, s, day) in enumerate(zip(df["winner_uid"].values,
-                                             df["loser_uid"].values,
-                                             df["surface"].values,
-                                             days)):
-        ro_w, ro_l = overall.get(w, START), overall.get(l, START)
-        rs_w = surf.get((w, s), START)
-        rs_l = surf.get((l, s), START)
+    inv_year = 1.0 / adp.DAYS_PER_YEAR
+    project_fn = adp.project_elo_as_of
+
+    for idx, (w, l, s, day, t) in enumerate(zip(df["winner_uid"].values,
+                                                df["loser_uid"].values,
+                                                df["surface"].values,
+                                                days,
+                                                tours)):
+        w_seen = w in overall
+        l_seen = l in overall
+        ws_seen = (w, s) in surf
+        ls_seen = (l, s) in surf
+        ro_w = overall[w] if w_seen else START
+        ro_l = overall[l] if l_seen else START
+        rs_w = surf[(w, s)] if ws_seen else START
+        rs_l = surf[(l, s)] if ls_seen else START
+
+        dob_w = dob_days.get(w)
+        dob_l = dob_days.get(l)
+        age_w = (day - dob_w) * inv_year if dob_w is not None else None
+        age_l = (day - dob_l) * inv_year if dob_l is not None else None
+        if age_w is not None and not (12.0 <= age_w <= 90.0):
+            age_w = None
+        if age_l is not None and not (12.0 <= age_l <= 90.0):
+            age_l = None
 
         if decay > 0.0:
-            ro_w = layoff_decay(ro_w, day - last_all.get(w, day), decay)
-            ro_l = layoff_decay(ro_l, day - last_all.get(l, day), decay)
-            rs_w = layoff_decay(rs_w, day - last_surf.get((w, s), day), decay)
-            rs_l = layoff_decay(rs_l, day - last_surf.get((l, s), day), decay)
+            if w_seen:
+                gap_w = day - last_all.get(w, day)
+                if gap_w > 0:
+                    al_w = last_age.get(w)
+                    ro_w = project_fn(ro_w, gap_w, tour=t, age_last=al_w, age_now=age_w, mode=mode, zero_drift=True)
+                    # Apply the same all-surface layoff + age transition to every stored surface rating
+                    # so off-season active players keep zero decay while long-layoff / aging veterans
+                    # do not leave unplayed surfaces frozen at pre-layoff peaks.
+                    for sf_k in SURFACES:
+                        key_ws = (w, sf_k)
+                        if key_ws in surf:
+                            surf[key_ws] = project_fn(
+                                surf[key_ws], gap_w, tour=t, age_last=al_w, age_now=age_w, mode=mode, zero_drift=True
+                            )
+                    if ws_seen:
+                        rs_w = surf[(w, s)]
+            if l_seen:
+                gap_l = day - last_all.get(l, day)
+                if gap_l > 0:
+                    al_l = last_age.get(l)
+                    ro_l = project_fn(ro_l, gap_l, tour=t, age_last=al_l, age_now=age_l, mode=mode, zero_drift=True)
+                    for sf_k in SURFACES:
+                        key_ls = (l, sf_k)
+                        if key_ls in surf:
+                            surf[key_ls] = project_fn(
+                                surf[key_ls], gap_l, tour=t, age_last=al_l, age_now=age_l, mode=mode, zero_drift=True
+                            )
+                    if ls_seen:
+                        rs_l = surf[(l, s)]
 
         diff = (1 - blend) * (ro_w - ro_l) + blend * (rs_w - rs_l)
         p_w = 1.0 / (1.0 + 10 ** (-diff / 400.0))
@@ -177,6 +255,10 @@ def run_elo_raw(df: pd.DataFrame, blend: float, decay: float):
         n_all[l] = n_all.get(l, 0) + 1
         last_all[w] = day
         last_all[l] = day
+        if age_w is not None:
+            last_age[w] = age_w
+        if age_l is not None:
+            last_age[l] = age_l
 
         # The surface rating updates against ITS OWN expectation, not the
         # blended one. Found 2026-09-09 by walking one row: with blend=0.0
@@ -195,8 +277,6 @@ def run_elo_raw(df: pd.DataFrame, blend: float, decay: float):
         surf[(l, s)] = rs_l - ksl * (1 - p_s)
         n_surf[(w, s)] = n_surf.get((w, s), 0) + 1
         n_surf[(l, s)] = n_surf.get((l, s), 0) + 1
-        last_surf[(w, s)] = day
-        last_surf[(l, s)] = day
 
     out = df.copy()
     out["p_winner_recomputed"] = preds

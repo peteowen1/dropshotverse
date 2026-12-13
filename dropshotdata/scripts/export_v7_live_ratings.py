@@ -31,6 +31,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import age_decay_projection as adp
 import bridge_tennismylife as bridge
 import derivative_markets_gh as dmg
 import elo_raw_ratings_for_xgb as elo_xgb
@@ -84,6 +85,7 @@ KALMAN_OU_GRACE_DAYS = 120.0
 KALMAN_OU_TAU_YR = 2.0
 KALMAN_OU_MU0 = KALMAN_PRIOR_BY_TIER["lower"]
 ELO_LAYOFF_DECAY = 0.3
+ELO_DECAY_MODE = adp.DEFAULT_MODE
 # OOS-verified WTA logit blend weights onto WTA 197k ITF Online Kalman (strictly Tune < 2025-07-01):
 #   - Main Tour (r1_l2_lean): alpha=0.08 (-0.00124 LL vs BF Open p=0.0448, -0.00095 vs BF Close)
 #   - WTA 125K / Qualifying (r1_l2_lean, tourney_level in C/Q): alpha=0.70 (Tune opt 0.709; Holdout -0.00125 LL)
@@ -238,10 +240,29 @@ def _score_r1_l2_lean(
     dt2 = max(0.0, float((m_ts - asof2).days)) if pd.notna(asof2) and pd.notna(m_ts) else 0.0
 
     # 1. Elo + Set/Game Elo + Layoff + Load
-    elo1, elo2 = _f(r1.get("elo_overall"), 1500.0), _f(r2.get("elo_overall"), 1500.0)
-    elos1, elos2 = _f(r1.get(f"elo_{s_key}"), elo1), _f(r2.get(f"elo_{s_key}"), elo2)
-    set1, set2 = _f(r1.get("set_elo"), 1500.0), _f(r2.get("set_elo"), 1500.0)
-    gam1, gam2 = _f(r1.get("game_elo"), 1500.0), _f(r2.get("game_elo"), 1500.0)
+    age1 = _f(r1.get("player_age"), float("nan"))
+    age2 = _f(r2.get("player_age"), float("nan"))
+    age1_last = age1 if math.isfinite(age1) else None
+    age2_last = age2 if math.isfinite(age2) else None
+    age1_now = (age1 + dt1 / adp.DAYS_PER_YEAR) if math.isfinite(age1) else None
+    age2_now = (age2 + dt2 / adp.DAYS_PER_YEAR) if math.isfinite(age2) else None
+    age_diff = (age1_now - age2_now) if (age1_now is not None and age2_now is not None) else float("nan")
+
+    def _proj_r(val: float, dt_d: float, a_last: float | None, a_now: float | None) -> float:
+        if dt_d <= 0.0:
+            return val
+        return adp.project_elo_as_of(
+            val, dt_d, tour=t_key, age_last=a_last, age_now=a_now, mode=ELO_DECAY_MODE, zero_drift=True
+        )
+
+    elo1 = _proj_r(_f(r1.get("elo_overall"), 1500.0), dt1, age1_last, age1_now)
+    elo2 = _proj_r(_f(r2.get("elo_overall"), 1500.0), dt2, age2_last, age2_now)
+    elos1 = _proj_r(_f(r1.get(f"elo_{s_key}"), _f(r1.get("elo_overall"), 1500.0)), dt1, age1_last, age1_now)
+    elos2 = _proj_r(_f(r2.get(f"elo_{s_key}"), _f(r2.get("elo_overall"), 1500.0)), dt2, age2_last, age2_now)
+    set1 = _proj_r(_f(r1.get("set_elo"), 1500.0), dt1, age1_last, age1_now)
+    set2 = _proj_r(_f(r2.get("set_elo"), 1500.0), dt2, age2_last, age2_now)
+    gam1 = _proj_r(_f(r1.get("game_elo"), 1500.0), dt1, age1_last, age1_now)
+    gam2 = _proj_r(_f(r2.get("game_elo"), 1500.0), dt2, age2_last, age2_now)
     elo_p = 1.0 / (1.0 + 10.0 ** ((elo2 - elo1) / 400.0))
     set_p = 1.0 / (1.0 + 10.0 ** ((set2 - set1) / 400.0))
     gam_p = 1.0 / (1.0 + 10.0 ** ((gam2 - gam1) / 400.0))
@@ -254,9 +275,6 @@ def _score_r1_l2_lean(
     load2 = _f(r2.get("recent_load_tau21"), 0.0) * math.exp(-dt2 / 21.0)
 
     n_prior_diff = _f(r1.get("n_prior"), 0.0) - _f(r2.get("n_prior"), 0.0)
-    age1 = _f(r1.get("player_age"), float("nan"))
-    age2 = _f(r2.get("player_age"), float("nan"))
-    age_diff = (age1 + dt1 / 365.25) - (age2 + dt2 / 365.25) if (math.isfinite(age1) and math.isfinite(age2)) else float("nan")
 
     # 2. Ridge BT + Fast Delta + Surface Variance
     rbt1, rbt2 = _f(r1.get("ridge_bt_overall"), 0.0), _f(r2.get("ridge_bt_overall"), 0.0)
@@ -485,18 +503,24 @@ def compute_kalman_win_logit(
     if pd.notna(m_ts) and getattr(m_ts, "tzinfo", None) is not None:
         m_ts = m_ts.tz_localize(None)
 
-    def _proj_var(r: dict, v_base: float) -> float:
+    def _proj_kal(r: dict, m_base: float, v_base: float, sw_base: float) -> tuple[float, float, float]:
         asof = pd.to_datetime(r.get("ratings_as_of"), errors="coerce")
         if pd.notna(asof) and getattr(asof, "tzinfo", None) is not None:
             asof = asof.tz_localize(None)
         dt = max(0.0, float((m_ts - asof).days)) if (pd.notna(m_ts) and pd.notna(asof)) else 0.0
-        return min(1.20, max(0.015, v_base) + KALMAN_Q_DAY * dt) + KALMAN_Q_MATCH
+        p_out = min(1.20, max(0.015, v_base) + KALMAN_Q_DAY * dt) + KALMAN_Q_MATCH
+        if dt <= 0.0:
+            return m_base, p_out, sw_base
+        t_k = str(r.get("tour") or "wta").lower()
+        ag = _f(r.get("player_age"), float("nan"))
+        a_last = ag if math.isfinite(ag) else None
+        a_now = (ag + dt / adp.DAYS_PER_YEAR) if math.isfinite(ag) else None
+        m_out, dec = _kalman_ou_decay(m_base, dt, tour=t_k, age_last=a_last, age_now=a_now)
+        return m_out, p_out, sw_base * dec
 
-    p1 = _proj_var(r1, v1)
-    p2 = _proj_var(r2, v2)
-    sw1 = _f(r1.get(f"kal_surf_{s_key}"), 0.0)
-    sw2 = _f(r2.get(f"kal_surf_{s_key}"), 0.0)
-    eta = (m1 - m2) + 0.35 * (sw1 - sw2)
+    m1_p, p1, sw1 = _proj_kal(r1, m1, v1, _f(r1.get(f"kal_surf_{s_key}"), 0.0))
+    m2_p, p2, sw2 = _proj_kal(r2, m2, v2, _f(r2.get(f"kal_surf_{s_key}"), 0.0))
+    eta = (m1_p - m2_p) + 0.35 * (sw1 - sw2)
     atten = 1.0 / math.sqrt(1.0 + (math.pi / 8.0) * (p1 + p2))
     return float(max(-20.0, min(20.0, eta * atten)))
 
@@ -768,7 +792,10 @@ def _load_player_bio_maps() -> tuple[dict[str, str], dict[str, tuple[float, pd.T
     return hand_map, age_ref
 
 
-def _load_rich_player_states(as_of_by_tour: dict[str, pd.Timestamp]) -> dict[str, dict[str, Any]]:
+def _load_rich_player_states(
+    as_of_by_tour: dict[str, pd.Timestamp],
+    dob_days: dict[str, int] | None = None,
+) -> dict[str, dict[str, Any]]:
     """Extract latest per-player Elo, Set/Game Elo, Hier posterior, Playstyle & Creative states from local caches."""
     states: dict[str, dict[str, Any]] = {}
 
@@ -874,11 +901,18 @@ def _load_rich_player_states(as_of_by_tour: dict[str, pd.Timestamp]) -> dict[str
             if pd.notna(s1) and pd.notna(s2):
                 s["serve_form"] = round(0.6 * float(s1) + 0.4 * float(s2), 4)
 
-    # Project Elo / Set-Elo / Game-Elo forward to tour as_of_ts via smooth asymptotic layoff decay
+    # Project Elo / Set-Elo / Game-Elo forward to tour as_of_ts via M6 hybrid layoff decay + concave age curve.
+    # Layoff dt ALWAYS uses all-surface last match date (`_last_dt`) so active players' off-season
+    # surfaces (e.g. Grass in winter) are never falsely decayed.
+    t0_epoch = pd.Timestamp("1970-01-01")
     for uid, s in states.items():
         tour_k = uid.split(":", 1)[0].lower() if ":" in uid else ""
         asof_ts = as_of_by_tour.get(tour_k)
         if asof_ts is not None:
+            all_surf_dt = s.get("_last_dt")
+            dob_d = dob_days.get(uid) if dob_days else None
+            asof_d = int((asof_ts - t0_epoch).days)
+            age_now = (asof_d - dob_d) / adp.DAYS_PER_YEAR if dob_d is not None else None
             for val_k, dt_k in (
                 ("elo_overall", "_last_dt"),
                 ("elo_hard", "_dt_hard"),
@@ -888,10 +922,34 @@ def _load_rich_player_states(as_of_by_tour: dict[str, pd.Timestamp]) -> dict[str
                 ("game_elo", "_dt_game_elo"),
             ):
                 val = s.get(val_k)
-                dt = s.get(dt_k)
-                if val is not None and pd.notna(dt):
-                    gap_d = max(0.0, float((asof_ts - dt).days))
-                    s[val_k] = round(elo_xgb.layoff_decay(float(val), gap_d, decay=ELO_LAYOFF_DECAY), 2)
+                comp_dt = s.get(dt_k)
+                # Use all-surface last match date so active players' off-season surfaces
+                # (e.g. Grass in winter) are never falsely decayed. Only fall back to the
+                # surface's own snapshot date when that surface row predates `_last_dt` by
+                # >400 days (e.g. a multi-year comeback playing one Grass match after 2022 Hard).
+                if pd.notna(all_surf_dt):
+                    if pd.notna(comp_dt) and (all_surf_dt - comp_dt).days > 400:
+                        ref_dt = comp_dt
+                    else:
+                        ref_dt = all_surf_dt
+                else:
+                    ref_dt = comp_dt
+                if val is not None and pd.notna(ref_dt):
+                    gap_d = max(0.0, float((asof_ts - ref_dt).days))
+                    ref_d = int((ref_dt - t0_epoch).days)
+                    age_last = (ref_d - dob_d) / adp.DAYS_PER_YEAR if dob_d is not None else None
+                    s[val_k] = round(
+                        adp.project_elo_as_of(
+                            float(val),
+                            gap_d,
+                            tour=tour_k,
+                            age_last=age_last,
+                            age_now=age_now,
+                            mode=ELO_DECAY_MODE,
+                            zero_drift=True,
+                        ),
+                        2,
+                    )
 
     # Clean internal temp keys
     for s in states.values():
@@ -906,29 +964,44 @@ def _kalman_ou_decay(
     mu0: float = KALMAN_OU_MU0,
     grace_days: float = KALMAN_OU_GRACE_DAYS,
     tau_yr: float = KALMAN_OU_TAU_YR,
+    *,
+    tour: str = "atp",
+    age_last: float | None = None,
+    age_now: float | None = None,
+    zero_drift: bool = True,
 ) -> tuple[float, float]:
-    """Ornstein-Uhlenbeck mean reversion on Kalman skill over long inactivity gaps."""
-    eff_days = float(gap_days) - float(grace_days)
-    if eff_days <= 0.0 or tau_yr <= 0.0:
-        return float(mu), 1.0
-    dec = math.exp(-(eff_days / 365.25) / float(tau_yr))
-    return float(mu0) + (float(mu) - float(mu0)) * dec, dec
+    """Ornstein-Uhlenbeck mean reversion + concave age curve delta on Kalman skill."""
+    return adp.project_kalman_mu_as_of(
+        float(mu),
+        float(gap_days),
+        tour=tour,
+        age_last=age_last,
+        age_now=age_now,
+        mu0=float(mu0),
+        grace_days=float(grace_days),
+        tau_yr=float(tau_yr),
+        zero_drift=zero_drift,
+    )
 
 
 def _compute_online_kalman_states(
     tour_df: pd.DataFrame,
     as_of_days: int,
     min_year: int = 2018,
+    tour: str | None = None,
+    dob_days: dict[str, int] | None = None,
 ) -> dict[str, dict[str, float]]:
     """Run strictly causal Online Adaptive Kalman filter (overall + surface) for one tour.
 
     Matches the OOS-verified layoff-adaptive EKF-Kalman recursion from
-    `eval_kalman_and_itf_futures_oos.py` / `exp_c_wta_itf_kalman_export_audit.py`.
+    `eval_kalman_and_itf_futures_oos.py` / `exp_c_wta_itf_kalman_export_audit.py`
+    augmented with Tune-fitted longitudinal concave age curve deltas.
     Returns per-player state projected forward to `as_of_days`.
     """
     sub = tour_df[tour_df["date"] >= pd.Timestamp(f"{min_year}-01-01")].copy()
     if sub.empty:
         return {}
+    t_key = str(tour or sub["tour"].iloc[0] if "tour" in sub.columns else "atp").lower()
     if "round" in sub.columns:
         sub["_ro"] = (
             sub["round"].fillna("").astype(str).str.strip().str.upper()
@@ -949,16 +1022,23 @@ def _compute_online_kalman_states(
     kal_mu: dict[str, float] = {}
     kal_p: dict[str, float] = {}
     kal_d: dict[str, int] = {}
+    kal_age: dict[str, float] = {}
     kal_smu: dict[tuple[str, str], float] = {}
+    dob_map = dob_days or {}
+    inv_year = 1.0 / adp.DAYS_PER_YEAR
 
     for i in range(len(sub)):
         w, l, s, d = wu[i], lu[i], surfs[i], int(dts[i])
         tier = "tour" if lf[i] == "tour" else ("lower" if lf[i] in ("lower", "qual_chall") else "futures")
         prior = KALMAN_PRIOR_BY_TIER[tier]
+        dw = dob_map.get(w)
+        dl = dob_map.get(l)
+        aw = (d - dw) * inv_year if dw is not None else None
+        al = (d - dl) * inv_year if dl is not None else None
 
         if w in kal_mu:
             gw = max(0, d - kal_d[w])
-            mw, dec_w = _kalman_ou_decay(kal_mu[w], gw)
+            mw, dec_w = _kalman_ou_decay(kal_mu[w], gw, tour=t_key, age_last=kal_age.get(w), age_now=aw)
             pw = min(1.20, kal_p[w] + KALMAN_Q_DAY * gw) + KALMAN_Q_MATCH
         else:
             mw = prior
@@ -966,7 +1046,7 @@ def _compute_online_kalman_states(
             pw = KALMAN_P0
         if l in kal_mu:
             gl = max(0, d - kal_d[l])
-            ml, dec_l = _kalman_ou_decay(kal_mu[l], gl)
+            ml, dec_l = _kalman_ou_decay(kal_mu[l], gl, tour=t_key, age_last=kal_age.get(l), age_now=al)
             pl = min(1.20, kal_p[l] + KALMAN_Q_DAY * gl) + KALMAN_Q_MATCH
         else:
             ml = prior
@@ -989,13 +1069,21 @@ def _compute_online_kalman_states(
         kal_p[l] = max(0.015, pl * (1.0 - (pl * info) / denom))
         kal_d[w] = d
         kal_d[l] = d
+        if aw is not None:
+            kal_age[w] = aw
+        if al is not None:
+            kal_age[l] = al
         kal_smu[(w, s)] = 0.96 * sw + 0.12 * err
         kal_smu[(l, s)] = 0.96 * sl - 0.12 * err
 
     out: dict[str, dict[str, float]] = {}
     for uid, mu in kal_mu.items():
         gap_asof = max(0, int(as_of_days) - kal_d[uid])
-        mu_asof, dec_asof = _kalman_ou_decay(mu, gap_asof)
+        du = dob_map.get(uid)
+        age_asof = (int(as_of_days) - du) * inv_year if du is not None else None
+        mu_asof, dec_asof = _kalman_ou_decay(
+            mu, gap_asof, tour=t_key, age_last=kal_age.get(uid), age_now=age_asof
+        )
         p_asof = min(1.20, kal_p[uid] + KALMAN_Q_DAY * gap_asof)
         out[uid] = {
             "kal_mu": round(float(mu_asof), 4),
@@ -1104,6 +1192,7 @@ def build_v7_ratings_table(
     """Fit latest-date Two-Horizon Ridge BT + Ridge Serve/Return + Online Kalman + Exp A Fatigue + Rich State."""
     updated_at = datetime.now(timezone.utc).isoformat()
     hand_map, age_ref = _load_player_bio_maps()
+    dob_days = adp.load_dob_days_map(DD / "raw" / "github", extra_age_ref=age_ref)
     freshness_src = raw_matches if raw_matches is not None else bridged_df
     freshness = bridge.compute_feed_freshness(freshness_src)
     data_freshness_json = json.dumps(
@@ -1127,7 +1216,7 @@ def build_v7_ratings_table(
         sub_t = bridged_df[bridged_df["tour"] == tour]
         if not sub_t.empty:
             as_of_by_tour[tour] = pd.Timestamp(sub_t["date"].max())
-    rich_states = _load_rich_player_states(as_of_by_tour)
+    rich_states = _load_rich_player_states(as_of_by_tour, dob_days=dob_days)
     fatigue_states = _compute_causal_fatigue_states(
         raw_matches if raw_matches is not None else bridged_df,
         as_of_by_tour,
@@ -1142,7 +1231,9 @@ def build_v7_ratings_table(
         as_of_days = int(prep["days"].max())
         as_of_ts = pd.Timestamp(sub["date"].max())
         as_of_dt = as_of_ts.strftime("%Y-%m-%d")
-        kal_states = _compute_online_kalman_states(sub, as_of_days=as_of_days, min_year=2018)
+        kal_states = _compute_online_kalman_states(
+            sub, as_of_days=as_of_days, min_year=2018, tour=tour, dob_days=dob_days
+        )
         snap = rtr.fit_ridge_bt_snapshot(prep, as_of_days=as_of_days)
         if not snap:
             continue
@@ -1167,7 +1258,12 @@ def build_v7_ratings_table(
             if uid not in active:
                 continue
             ar = age_ref.get(uid)
-            p_age = round(ar[0] + max(0.0, (as_of_ts - ar[1]).days / 365.25), 2) if ar is not None else None
+            if ar is not None:
+                p_age = round(ar[0] + max(0.0, (as_of_ts - ar[1]).days / adp.DAYS_PER_YEAR), 2)
+            elif uid in dob_days:
+                p_age = round((as_of_days - dob_days[uid]) / adp.DAYS_PER_YEAR, 2)
+            else:
+                p_age = None
             rs = rich_states.get(uid) or {}
             ks = kal_states.get(uid) or {}
             fs = fatigue_states.get(uid) or {}
@@ -1469,11 +1565,11 @@ def main() -> None:
         print(sub[["player_name", "ridge_bt_overall", "kal_mu", "kal_var", "elo_overall", "days_since_last", "matches_7d", "prev_retired"]].head(5).to_string(index=False))
 
     BLOG_DIR.mkdir(parents=True, exist_ok=True)
-    v7_df.to_parquet(OUT_PATH, index=False)
+    v7_df.to_parquet(OUT_PATH, index=False, compression="snappy")
     print(f"Wrote {OUT_PATH} ({len(v7_df):,} rows, {len(v7_df.columns)} cols) in {time.time() - t0:.1f}s")
     cpi_df = build_tourney_cpi_table()
     if not cpi_df.empty:
-        cpi_df.to_parquet(CPI_OUT_PATH, index=False)
+        cpi_df.to_parquet(CPI_OUT_PATH, index=False, compression="snappy")
         print(f"Wrote {CPI_OUT_PATH} ({len(cpi_df):,} tour-tournaments)")
 
 
