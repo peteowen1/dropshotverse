@@ -48,9 +48,8 @@ QUAL_ROUNDS = {"Q1", "Q2", "Q3", "Q4", "Q5", "ER"}
 MAIN_ROUNDS = {"R128", "R64", "R32", "R16", "QF", "RR", "SF", "F", "BR"}
 
 LAYOFF_PERIOD = 500.0
-LAYOFF_GRACE = 30.0
-LAYOFF_GRADIENT = 100.0
-_LAYOFF_DRIFT = 1.0 / (1.0 + math.exp((LAYOFF_PERIOD - LAYOFF_GRACE) / LAYOFF_GRADIENT))
+LAYOFF_GRACE = 120.0
+LAYOFF_POWER = 1.5
 
 
 def log(m: str) -> None:
@@ -115,12 +114,18 @@ def k_factor(n: int) -> float:
     return max(K_MIN, K_BASE / ((n + 5) ** K_SHAPE))
 
 
-def layoff_decay(rating: float, days_gap: float, decay: float) -> float:
-    if decay <= 0.0 or days_gap <= 0.0:
-        return rating
-    logistic = 1.0 / (1.0 + math.exp((LAYOFF_PERIOD - days_gap) / LAYOFF_GRADIENT))
-    frac = decay * max(0.0, (logistic - _LAYOFF_DRIFT) / (1.0 - _LAYOFF_DRIFT))
-    return rating - frac * (rating - START)
+def layoff_decay(rating: float, days_gap: float, decay: float = 0.3) -> float:
+    """Smooth asymptotic layoff decay toward START (1500) with no hard cap.
+
+    Absences up to LAYOFF_GRACE (120d: offseason / normal 2-4 month injury) incur
+    zero decay; longer layoffs revert asymptotically toward START via
+    exp(-decay * ((days_gap - LAYOFF_GRACE) / LAYOFF_PERIOD) ** LAYOFF_POWER).
+    """
+    if decay <= 0.0 or days_gap <= LAYOFF_GRACE:
+        return float(rating)
+    u = (float(days_gap) - LAYOFF_GRACE) / LAYOFF_PERIOD
+    keep = math.exp(-float(decay) * (u ** LAYOFF_POWER))
+    return START + (float(rating) - START) * keep
 
 
 def run_elo_raw(df: pd.DataFrame, blend: float, decay: float):
