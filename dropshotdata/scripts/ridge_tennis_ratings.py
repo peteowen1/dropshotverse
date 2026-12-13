@@ -136,7 +136,11 @@ def fit_ridge_bt_snapshot(df_hist: pd.DataFrame,
     is_tour = sub["is_tour"].values
     tour_cnt = np.bincount(np.concatenate([i1[is_tour], i2[is_tour]]), minlength=n_p)
     trust = np.minimum(1.0, tour_cnt / 10.0)
-    mu0_overall = trust * mu_raw + (1.0 - trust) * np.minimum(mu_raw, -0.25)
+    mu0_tier = trust * mu_raw + (1.0 - trust) * np.minimum(mu_raw, -0.25)
+    # Shrink prior toward replacement (-0.90) as effective recent match weight den -> 0,
+    # so retired or long-inactive Tour stars do not floor at +0.20.
+    act_trust = den / (den + 2.0)
+    mu0_overall = act_trust * mu0_tier + (1.0 - act_trust) * (-0.90)
 
     # Parameter layout: [overall (0..n_p-1), Hard (n_p..2n_p-1), Clay (2n_p..3n_p-1), Grass (3n_p..4n_p-1)]
     s_idx = sub["surf_idx"].values  # 0, 1, 2 (Carpet mapped to Hard)

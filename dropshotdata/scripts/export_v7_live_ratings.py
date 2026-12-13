@@ -33,6 +33,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import bridge_tennismylife as bridge
 import derivative_markets_gh as dmg
+import elo_raw_ratings_for_xgb as elo_xgb
 import hierarchical_model as hm
 import ridge_tennis_ratings as rtr
 import tennis_physics_gh as gh
@@ -75,6 +76,14 @@ KALMAN_Q_DAY = 0.00055
 KALMAN_Q_MATCH = 0.008
 KALMAN_P0 = 0.65
 KALMAN_PRIOR_BY_TIER = {"tour": 0.40, "lower": -0.25, "futures": -0.95}
+# Principled Ornstein-Uhlenbeck mean reversion on kal_mu over long inactivity gaps:
+# gaps <= 120d (offseason / normal 2-4 month injury) leave skill untouched; multi-year
+# absences decay smoothly toward Tour/Challenger replacement (-0.25) with tau=2.0 yr
+# (verified OOS 2021-2026: >=365d comeback LL improves 0.5958 -> 0.5257, 180-365d 0.5728 -> 0.5510).
+KALMAN_OU_GRACE_DAYS = 120.0
+KALMAN_OU_TAU_YR = 2.0
+KALMAN_OU_MU0 = KALMAN_PRIOR_BY_TIER["lower"]
+ELO_LAYOFF_DECAY = 0.3
 # OOS-verified WTA logit blend weights onto WTA 197k ITF Online Kalman (strictly Tune < 2025-07-01):
 #   - Main Tour (r1_l2_lean): alpha=0.08 (-0.00124 LL vs BF Open p=0.0448, -0.00095 vs BF Close)
 #   - WTA 125K / Qualifying (r1_l2_lean, tourney_level in C/Q): alpha=0.70 (Tune opt 0.709; Holdout -0.00125 LL)
@@ -831,9 +840,11 @@ def _load_rich_player_states(as_of_by_tour: dict[str, pd.Timestamp]) -> dict[str
                 d[["date", "winner_uid", col_w]].rename(columns={"winner_uid": "uid", col_w: "val"}),
                 d[["date", "loser_uid", col_l]].rename(columns={"loser_uid": "uid", col_l: "val"}),
             ], ignore_index=True).sort_values("date").drop_duplicates("uid", keep="last")
-            for uid, val in zip(both["uid"], both["val"]):
+            for uid, dt, val in zip(both["uid"], both["date"], both["val"]):
                 if pd.notna(val):
-                    _st(uid)[out_k] = round(float(val), 2)
+                    s = _st(uid)
+                    s[out_k] = round(float(val), 2)
+                    s[f"_dt_{out_k}"] = dt
 
     # 3. Creative state (rank_points, min_3d, min_14d, serve/return rolling form)
     cp = SCRATCH_DIR / "creative_tennis_features_2010_2026.parquet"
@@ -863,11 +874,45 @@ def _load_rich_player_states(as_of_by_tour: dict[str, pd.Timestamp]) -> dict[str
             if pd.notna(s1) and pd.notna(s2):
                 s["serve_form"] = round(0.6 * float(s1) + 0.4 * float(s2), 4)
 
+    # Project Elo / Set-Elo / Game-Elo forward to tour as_of_ts via smooth asymptotic layoff decay
+    for uid, s in states.items():
+        tour_k = uid.split(":", 1)[0].lower() if ":" in uid else ""
+        asof_ts = as_of_by_tour.get(tour_k)
+        if asof_ts is not None:
+            for val_k, dt_k in (
+                ("elo_overall", "_last_dt"),
+                ("elo_hard", "_dt_hard"),
+                ("elo_clay", "_dt_clay"),
+                ("elo_grass", "_dt_grass"),
+                ("set_elo", "_dt_set_elo"),
+                ("game_elo", "_dt_game_elo"),
+            ):
+                val = s.get(val_k)
+                dt = s.get(dt_k)
+                if val is not None and pd.notna(dt):
+                    gap_d = max(0.0, float((asof_ts - dt).days))
+                    s[val_k] = round(elo_xgb.layoff_decay(float(val), gap_d, decay=ELO_LAYOFF_DECAY), 2)
+
     # Clean internal temp keys
     for s in states.values():
         for k in [k for k in list(s.keys()) if k.startswith("_")]:
             del s[k]
     return states
+
+
+def _kalman_ou_decay(
+    mu: float,
+    gap_days: float,
+    mu0: float = KALMAN_OU_MU0,
+    grace_days: float = KALMAN_OU_GRACE_DAYS,
+    tau_yr: float = KALMAN_OU_TAU_YR,
+) -> tuple[float, float]:
+    """Ornstein-Uhlenbeck mean reversion on Kalman skill over long inactivity gaps."""
+    eff_days = float(gap_days) - float(grace_days)
+    if eff_days <= 0.0 or tau_yr <= 0.0:
+        return float(mu), 1.0
+    dec = math.exp(-(eff_days / 365.25) / float(tau_yr))
+    return float(mu0) + (float(mu) - float(mu0)) * dec, dec
 
 
 def _compute_online_kalman_states(
@@ -912,20 +957,24 @@ def _compute_online_kalman_states(
         prior = KALMAN_PRIOR_BY_TIER[tier]
 
         if w in kal_mu:
-            mw = kal_mu[w]
-            pw = min(1.20, kal_p[w] + KALMAN_Q_DAY * max(0, d - kal_d[w])) + KALMAN_Q_MATCH
+            gw = max(0, d - kal_d[w])
+            mw, dec_w = _kalman_ou_decay(kal_mu[w], gw)
+            pw = min(1.20, kal_p[w] + KALMAN_Q_DAY * gw) + KALMAN_Q_MATCH
         else:
             mw = prior
+            dec_w = 1.0
             pw = KALMAN_P0
         if l in kal_mu:
-            ml = kal_mu[l]
-            pl = min(1.20, kal_p[l] + KALMAN_Q_DAY * max(0, d - kal_d[l])) + KALMAN_Q_MATCH
+            gl = max(0, d - kal_d[l])
+            ml, dec_l = _kalman_ou_decay(kal_mu[l], gl)
+            pl = min(1.20, kal_p[l] + KALMAN_Q_DAY * gl) + KALMAN_Q_MATCH
         else:
             ml = prior
+            dec_l = 1.0
             pl = KALMAN_P0
 
-        sw = kal_smu.get((w, s), 0.0)
-        sl = kal_smu.get((l, s), 0.0)
+        sw = kal_smu.get((w, s), 0.0) * dec_w
+        sl = kal_smu.get((l, s), 0.0) * dec_l
         eta = (mw - ml) + 0.35 * (sw - sl)
         v_tot = pw + pl
         atten = 1.0 / math.sqrt(1.0 + (math.pi / 8.0) * v_tot)
@@ -945,13 +994,15 @@ def _compute_online_kalman_states(
 
     out: dict[str, dict[str, float]] = {}
     for uid, mu in kal_mu.items():
-        p_asof = min(1.20, kal_p[uid] + KALMAN_Q_DAY * max(0, int(as_of_days) - kal_d[uid]))
+        gap_asof = max(0, int(as_of_days) - kal_d[uid])
+        mu_asof, dec_asof = _kalman_ou_decay(mu, gap_asof)
+        p_asof = min(1.20, kal_p[uid] + KALMAN_Q_DAY * gap_asof)
         out[uid] = {
-            "kal_mu": round(float(mu), 4),
+            "kal_mu": round(float(mu_asof), 4),
             "kal_var": round(float(p_asof), 5),
-            "kal_surf_hard": round(float(kal_smu.get((uid, "hard"), 0.0)), 4),
-            "kal_surf_clay": round(float(kal_smu.get((uid, "clay"), 0.0)), 4),
-            "kal_surf_grass": round(float(kal_smu.get((uid, "grass"), 0.0)), 4),
+            "kal_surf_hard": round(float(kal_smu.get((uid, "hard"), 0.0) * dec_asof), 4),
+            "kal_surf_clay": round(float(kal_smu.get((uid, "clay"), 0.0) * dec_asof), 4),
+            "kal_surf_grass": round(float(kal_smu.get((uid, "grass"), 0.0) * dec_asof), 4),
         }
     return out
 
