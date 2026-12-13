@@ -68,6 +68,7 @@ import numpy as np
 import pandas as pd
 import xgboost as xgb
 
+import age_decay_projection as adp
 import elo_freshness
 import hierarchical_model as hm
 import train_best_model as tbm
@@ -295,7 +296,16 @@ def build_player_table(field_uids: list[str], tour: str, date0, surface: str,
     # two months (F1). Checked once per file version per process.
     elo_freshness.check_once(ELO_RAW_PATH, SET_ELO_PATH, GAME_ELO_PATH)
     elo = pd.read_parquet(ELO_RAW_PATH)
-    elo_t = elo[(elo["tour"] == tour) & (elo["level_file"] == "tour") & (elo["date"] < date0)]
+    elo_any = elo[(elo["tour"] == tour) & (elo["date"] < date0)]
+    elo_t = elo_any[elo_any["level_file"] == "tour"]
+
+    # All-surface, all-level last match date per player for layoff projection
+    any_w = elo_any[["date", "winner_uid"]].rename(columns={"winner_uid": "uid"})
+    any_l = elo_any[["date", "loser_uid"]].rename(columns={"loser_uid": "uid"})
+    any_all = pd.concat([any_w, any_l], ignore_index=True)
+    any_all = any_all[any_all["uid"].isin(field_uids)].sort_values("date")
+    last_any_dt = any_all.drop_duplicates(subset="uid", keep="last").set_index("uid")["date"].to_dict()
+    known_age_uids = set(age_table.loc[age_table["date"] < date0, "uid"])
 
     long_w = elo_t[["date", "winner_uid", "ro_winner"]].rename(columns={"winner_uid": "uid", "ro_winner": "ro"})
     long_l = elo_t[["date", "loser_uid", "ro_loser"]].rename(columns={"loser_uid": "uid", "ro_loser": "ro"})
@@ -353,6 +363,21 @@ def build_player_table(field_uids: list[str], tour: str, date0, surface: str,
         weeks_since_last = (date0 - last_date).days / 7.0 if last_date is not None else np.nan
         state = hier_snapshot.get(uid, hm.PlayerState())
         age = latest_age_at(age_table, uid, date0)
+        # Project stored ratings forward to date0 via M6 hybrid layoff decay + concave age curve
+        # using all-surface last match date; missing DOB falls back cleanly to delta_age = 0.0.
+        ref_dt = last_any_dt.get(uid, last_date)
+        if ref_dt is not None and pd.notna(ref_dt):
+            gap_d = max(0.0, float((date0 - ref_dt).days))
+            age_now_real = age if (uid in known_age_uids) else None
+            if gap_d > 0.0:
+                if uid in latest_ro.index:
+                    ro = adp.project_elo_as_of(ro, gap_d, tour=tour, age_now=age_now_real, zero_drift=True)
+                if uid in latest_rs.index:
+                    rs = adp.project_elo_as_of(rs, gap_d, tour=tour, age_now=age_now_real, zero_drift=True)
+                if uid in latest_set_elo.index:
+                    set_elo = adp.project_elo_as_of(set_elo, gap_d, tour=tour, age_now=age_now_real, zero_drift=True)
+                if uid in latest_game_elo.index:
+                    game_elo = adp.project_elo_as_of(game_elo, gap_d, tour=tour, age_now=age_now_real, zero_drift=True)
         serve_form = float(latest_form.loc[uid, "serve_form"]) if uid in latest_form.index else np.nan
         return_form = float(latest_form.loc[uid, "return_form"]) if uid in latest_form.index else np.nan
         rows.append({"uid": uid, "ro": ro, "rs": rs, "set_elo": set_elo, "game_elo": game_elo,

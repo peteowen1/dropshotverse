@@ -377,7 +377,7 @@ def main() -> None:
     ratings["updated_at"] = updated_at
     check_ratings_anchors(ratings, included_through)
     ratings_path = BLOG_DIR / "ratings.parquet"
-    ratings.to_parquet(ratings_path)
+    ratings.to_parquet(ratings_path, compression="snappy")
     log(f"wrote {ratings_path} ({len(ratings):,} rows, as of {as_of.date()})")
     if args.ratings_only:
         log("--ratings-only: predictions.parquet left untouched")
@@ -387,7 +387,7 @@ def main() -> None:
     predictions = build_predictions_table()
     predictions["updated_at"] = updated_at
     predictions_path = BLOG_DIR / "predictions.parquet"
-    predictions.to_parquet(predictions_path)
+    predictions.to_parquet(predictions_path, compression="snappy")
     log(f"wrote {predictions_path} ({len(predictions):,} rows)")
 
     log("\n=== validate outputs (torp convention: required files must exist and be non-trivial) ===")
