@@ -20,12 +20,14 @@ from pathlib import Path
 
 import pandas as pd
 
+import age_decay_projection as adp
 import elo_raw_ratings_for_xgb as erx
 from bridge_tennismylife import load_matches_with_bridge, log
 
 import _common
 SCRATCH = _common.SCRATCH
 OUT_PATH = SCRATCH / "elo_raw_ratings_full.parquet"
+STATE_OUT_PATH = SCRATCH / "elo_state_snapshot.parquet"
 BLEND = 0.0
 DECAY = 0.3
 
@@ -43,8 +45,16 @@ def main() -> None:
     df = erx.prepare(combined_raw)
     log(f"prepared: {len(df):,} rows kept, date range {df['date'].min().date()} -> {df['date'].max().date()}")
 
-    log(f"fitting Elo (blend={BLEND}, decay={DECAY})...")
-    fitted = erx.run_elo_raw(df, BLEND, DECAY)
+    extra_age_ref = None
+    try:
+        from export_v7_live_ratings import _load_player_bio_maps
+        _, extra_age_ref = _load_player_bio_maps()
+    except Exception:
+        extra_age_ref = None
+    dob_days = adp.load_dob_days_map(erx.ARCHIVE, extra_age_ref=extra_age_ref)
+
+    log(f"fitting Elo (blend={BLEND}, decay={DECAY}, dob_map={len(dob_days):,})...")
+    fitted, state = erx.run_elo_raw(df, BLEND, DECAY, dob_days=dob_days, return_state=True)
 
     out_cols = ["date", "tour", "level_file", "surface", "round", "best_of",
                "winner_uid", "loser_uid", "winner_name", "loser_name",
@@ -53,6 +63,10 @@ def main() -> None:
                "p_winner_recomputed"]
     fitted[out_cols].to_parquet(OUT_PATH, compression="snappy")
     log(f"wrote {OUT_PATH} ({len(fitted):,} rows)")
+
+    snap_df = erx.state_to_snapshot_df(state, max_date=str(df["date"].max().date()))
+    snap_df.to_parquet(STATE_OUT_PATH, index=False, compression="snappy")
+    log(f"wrote {STATE_OUT_PATH} ({len(snap_df):,} players)")
 
 
 if __name__ == "__main__":

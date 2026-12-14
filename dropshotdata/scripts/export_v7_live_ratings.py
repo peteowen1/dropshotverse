@@ -206,6 +206,54 @@ def adjust_tennis_market_overlay(
     return max(1e-4, min(1.0 - 1e-4, _sigmoid(_logit(p_mkt) + shift)))
 
 
+def project_v7_elo_rating(
+    elo_val: float,
+    dt_days: float,
+    *,
+    tour: str = "atp",
+    age_last: float | None = None,
+    age_now: float | None = None,
+    elo_state: float | None = None,
+    mu_bar_elo: float | None = None,
+    alpha_lag: float = ELO_ELOLAG_ALPHA,
+    mode: str = ELO_DECAY_MODE,
+) -> float:
+    """Project a v7_ratings Elo value forward by `dt_days` with ZERO double-counting.
+
+    - When zero-drift `elo_state` is present (and finite), applies exact M6_EloLag
+      `project_elo_lag_as_of(elo_state, dt_days, tour=tour, age_now=age_now, mu_bar_elo=mu_bar_elo)`.
+      At `dt_days == 0.0`, this reproduces stored `elo_overall` identically (< 1e-6)
+      without double-counting the lag shift; with missing DOB (`age_now` or `mu_bar_elo` None),
+      `elo_lag_delta` gracefully returns 0.0 (pure OU layoff decay).
+    - When `elo_state` is absent (legacy v7_ratings rows or set_elo/game_elo), falls back
+      cleanly to `elo_val` at `dt_days <= 0` and `project_elo_as_of(..., zero_drift=True)`
+      for `dt_days > 0` without double-counting.
+    """
+    if elo_state is not None and math.isfinite(elo_state):
+        mb = mu_bar_elo if (mu_bar_elo is not None and math.isfinite(mu_bar_elo)) else None
+        return adp.project_elo_lag_as_of(
+            float(elo_state),
+            max(0.0, float(dt_days)),
+            tour=tour,
+            age_now=age_now,
+            mu_bar_elo=mb,
+            alpha_lag=alpha_lag,
+            mode=mode,
+        )
+    if dt_days <= 0.0:
+        return float(elo_val)
+    return adp.project_elo_as_of(
+        float(elo_val),
+        float(dt_days),
+        tour=tour,
+        age_last=age_last,
+        age_now=age_now,
+        alpha_age=alpha_lag,
+        mode=mode,
+        zero_drift=True,
+    )
+
+
 def _score_r1_l2_lean(
     r1: dict[str, Any],
     r2: dict[str, Any],
@@ -249,28 +297,51 @@ def _score_r1_l2_lean(
     age2_now = (age2 + dt2 / adp.DAYS_PER_YEAR) if math.isfinite(age2) else None
     age_diff = (age1_now - age2_now) if (age1_now is not None and age2_now is not None) else float("nan")
 
-    def _proj_r(val: float, dt_d: float, a_last: float | None, a_now: float | None, mu_bar: float | None = None) -> float:
-        if mu_bar is not None and math.isfinite(mu_bar):
-            return adp.project_elo_lag_as_of(
-                val, dt_d, tour=t_key, age_now=a_now, mu_bar_elo=mu_bar,
-                alpha_lag=ELO_ELOLAG_ALPHA, mode=ELO_DECAY_MODE,
-            )
-        if dt_d <= 0.0:
-            return val
-        return adp.project_elo_as_of(
-            val, dt_d, tour=t_key, age_last=a_last, age_now=a_now,
-            alpha_age=ELO_ELOLAG_ALPHA, mode=ELO_DECAY_MODE, zero_drift=True,
+    def _proj_r(
+        val: float,
+        dt_d: float,
+        a_last: float | None,
+        a_now: float | None,
+        mu_bar: float | None = None,
+        state_val: float | None = None,
+    ) -> float:
+        return project_v7_elo_rating(
+            val,
+            dt_d,
+            tour=t_key,
+            age_last=a_last,
+            age_now=a_now,
+            elo_state=state_val,
+            mu_bar_elo=mu_bar,
+            alpha_lag=ELO_ELOLAG_ALPHA,
+            mode=ELO_DECAY_MODE,
         )
 
-    mb1_raw = _f(r1.get("mu_bar_elo"), float("nan"))
-    mb2_raw = _f(r2.get("mu_bar_elo"), float("nan"))
-    mb1 = mb1_raw if math.isfinite(mb1_raw) else None
-    mb2 = mb2_raw if math.isfinite(mb2_raw) else None
+    def _opt_f(row: dict[str, Any], key: str, fallback_key: str | None = None) -> float | None:
+        v = _f(row.get(key), float("nan"))
+        if math.isfinite(v):
+            return v
+        if fallback_key is not None:
+            v2 = _f(row.get(fallback_key), float("nan"))
+            if math.isfinite(v2):
+                return v2
+        return None
 
-    elo1 = _proj_r(_f(r1.get("elo_overall"), 1500.0), dt1, age1_last, age1_now, mb1)
-    elo2 = _proj_r(_f(r2.get("elo_overall"), 1500.0), dt2, age2_last, age2_now, mb2)
-    elos1 = _proj_r(_f(r1.get(f"elo_{s_key}"), _f(r1.get("elo_overall"), 1500.0)), dt1, age1_last, age1_now, mb1)
-    elos2 = _proj_r(_f(r2.get(f"elo_{s_key}"), _f(r2.get("elo_overall"), 1500.0)), dt2, age2_last, age2_now, mb2)
+    mb1 = _opt_f(r1, "mu_bar_elo")
+    mb2 = _opt_f(r2, "mu_bar_elo")
+    mbs1 = _opt_f(r1, f"mu_bar_{s_key}", "mu_bar_elo")
+    mbs2 = _opt_f(r2, f"mu_bar_{s_key}", "mu_bar_elo")
+    st1 = _opt_f(r1, "elo_state_overall")
+    st2 = _opt_f(r2, "elo_state_overall")
+    has_surf1 = math.isfinite(_f(r1.get(f"elo_{s_key}"), float("nan")))
+    has_surf2 = math.isfinite(_f(r2.get(f"elo_{s_key}"), float("nan")))
+    sts1 = _opt_f(r1, f"elo_state_{s_key}", None if has_surf1 else "elo_state_overall")
+    sts2 = _opt_f(r2, f"elo_state_{s_key}", None if has_surf2 else "elo_state_overall")
+
+    elo1 = _proj_r(_f(r1.get("elo_overall"), 1500.0), dt1, age1_last, age1_now, mb1, st1)
+    elo2 = _proj_r(_f(r2.get("elo_overall"), 1500.0), dt2, age2_last, age2_now, mb2, st2)
+    elos1 = _proj_r(_f(r1.get(f"elo_{s_key}"), _f(r1.get("elo_overall"), 1500.0)), dt1, age1_last, age1_now, mbs1, sts1)
+    elos2 = _proj_r(_f(r2.get(f"elo_{s_key}"), _f(r2.get("elo_overall"), 1500.0)), dt2, age2_last, age2_now, mbs2, sts2)
     set1 = _proj_r(_f(r1.get("set_elo"), 1500.0), dt1, age1_last, age1_now)
     set2 = _proj_r(_f(r2.get("set_elo"), 1500.0), dt2, age2_last, age2_now)
     gam1 = _proj_r(_f(r1.get("game_elo"), 1500.0), dt1, age1_last, age1_now)
@@ -804,9 +875,60 @@ def _load_player_bio_maps() -> tuple[dict[str, str], dict[str, tuple[float, pd.T
     return hand_map, age_ref
 
 
+def _compute_elo_state_snapshot_from_df(
+    bridged_df: pd.DataFrame,
+    dob_days: dict[str, int] | None = None,
+) -> pd.DataFrame:
+    """Compute exact zero-drift M6_EloLag state snapshot on the fly from `bridged_df`.
+
+    Excludes ATP `level_file == 'futures'` to stay 100% aligned with `elo_raw_ratings_for_xgb.py`
+    (which includes Tour + Qual/Chall + WTA Qual/ITF).
+    """
+    if bridged_df is None or bridged_df.empty:
+        return pd.DataFrame()
+    req = {"date", "tour", "surface", "winner_uid", "loser_uid"}
+    if not req.issubset(bridged_df.columns):
+        return pd.DataFrame()
+    sub = bridged_df.copy()
+    if "level_file" in sub.columns:
+        is_atp_fut = (
+            (sub["tour"].astype(str).str.lower() == "atp")
+            & (sub["level_file"].astype(str).str.lower() == "futures")
+        )
+        sub = sub[~is_atp_fut]
+    if sub.empty:
+        return pd.DataFrame()
+    sub["date"] = pd.to_datetime(sub["date"], errors="coerce")
+    sub = sub.dropna(subset=["date"]).copy()
+    if sub.empty:
+        return pd.DataFrame()
+    sub["surface"] = sub["surface"].astype(str).str.strip().str.title()
+    sub.loc[~sub["surface"].isin(elo_xgb.SURFACES), "surface"] = "Unknown"
+    if "round" in sub.columns:
+        sub["_rr"] = (
+            sub["round"].fillna("").astype(str).str.strip().str.upper()
+            .map(elo_xgb.ROUND_RANK)
+        )
+        sub = sub.sort_values(["date", "_rr"], kind="mergesort", na_position="last").drop(columns=["_rr"])
+    else:
+        sub = sub.sort_values("date", kind="mergesort")
+    sub = sub.reset_index(drop=True)
+    _, state = elo_xgb.run_elo_raw(
+        sub,
+        blend=0.0,
+        decay=ELO_LAYOFF_DECAY,
+        dob_days=dob_days if dob_days is not None else {},
+        mode=ELO_DECAY_MODE,
+        alpha_lag=ELO_ELOLAG_ALPHA,
+        return_state=True,
+    )
+    return elo_xgb.state_to_snapshot_df(state, max_date=str(sub["date"].max().date()))
+
+
 def _load_rich_player_states(
     as_of_by_tour: dict[str, pd.Timestamp],
     dob_days: dict[str, int] | None = None,
+    elo_fallback_df: pd.DataFrame | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Extract latest per-player Elo, Set/Game Elo, Hier posterior, Playstyle & Creative states from local caches."""
     states: dict[str, dict[str, Any]] = {}
@@ -963,6 +1085,61 @@ def _load_rich_player_states(
                         ),
                         2,
                     )
+
+    # Overlay exact post-match zero-drift M6_EloLag state (`elo_state_*`) + `mu_bar_*` baselines.
+    # Reads `elo_state_snapshot.parquet` written by `regen_elo_raw_with_bridge.py` when present and fresh;
+    # otherwise computes on the fly from `elo_fallback_df` (excluding ATP futures).
+    snap_df = pd.DataFrame()
+    snap_p = SCRATCH_DIR / "elo_state_snapshot.parquet"
+    max_asof_str = max((ts.strftime("%Y-%m-%d") for ts in as_of_by_tour.values()), default=None)
+    if snap_p.exists():
+        try:
+            cand = pd.read_parquet(snap_p)
+            snap_dt = str(cand["snapshot_max_date"].iloc[0]) if (not cand.empty and "snapshot_max_date" in cand.columns) else None
+            if not cand.empty and (max_asof_str is None or (snap_dt is not None and snap_dt >= max_asof_str)):
+                snap_df = cand
+        except Exception:
+            snap_df = pd.DataFrame()
+    if snap_df.empty and elo_fallback_df is not None and not elo_fallback_df.empty:
+        snap_df = _compute_elo_state_snapshot_from_df(elo_fallback_df, dob_days=dob_days)
+
+    if not snap_df.empty:
+        for row in snap_df.itertuples(index=False):
+            uid = str(row.uid)
+            tour_k = str(row.tour or (uid.split(":", 1)[0] if ":" in uid else "")).lower()
+            asof_ts = as_of_by_tour.get(tour_k)
+            if asof_ts is None:
+                continue
+            asof_d = int((asof_ts - t0_epoch).days)
+            last_d = int(row.last_match_day)
+            gap_d = max(0.0, float(asof_d - last_d))
+            s = _st(uid)
+
+            ro_st = round(adp.layoff_decay_only(float(row.elo_state_overall), gap_d, mode=ELO_DECAY_MODE), 4)
+            s["elo_state_overall"] = ro_st
+            for sf in ("hard", "clay", "grass"):
+                raw_sv = getattr(row, f"elo_state_{sf}", float("nan"))
+                if raw_sv is not None and math.isfinite(float(raw_sv)):
+                    s[f"elo_state_{sf}"] = round(adp.layoff_decay_only(float(raw_sv), gap_d, mode=ELO_DECAY_MODE), 4)
+                else:
+                    s[f"elo_state_{sf}"] = ro_st
+
+            mb_o_raw = getattr(row, "mu_bar_elo", float("nan"))
+            mb_o = round(float(mb_o_raw), 4) if (mb_o_raw is not None and math.isfinite(float(mb_o_raw))) else None
+            if mb_o is not None:
+                s["mu_bar_elo"] = mb_o
+            for sf in ("hard", "clay", "grass"):
+                mb_s_raw = getattr(row, f"mu_bar_{sf}", float("nan"))
+                if mb_s_raw is not None and math.isfinite(float(mb_s_raw)):
+                    s[f"mu_bar_{sf}"] = round(float(mb_s_raw), 4)
+                elif mb_o is not None:
+                    s[f"mu_bar_{sf}"] = mb_o
+
+            s["n_prior"] = int(row.n_prior)
+            last_dt_str = (t0_epoch + pd.Timedelta(days=last_d)).strftime("%Y-%m-%d")
+            prev_lmd = s.get("last_match_date")
+            if prev_lmd is None or last_dt_str >= str(prev_lmd):
+                s["last_match_date"] = last_dt_str
 
     # Clean internal temp keys
     for s in states.values():
@@ -1229,7 +1406,7 @@ def build_v7_ratings_table(
         sub_t = bridged_df[bridged_df["tour"] == tour]
         if not sub_t.empty:
             as_of_by_tour[tour] = pd.Timestamp(sub_t["date"].max())
-    rich_states = _load_rich_player_states(as_of_by_tour, dob_days=dob_days)
+    rich_states = _load_rich_player_states(as_of_by_tour, dob_days=dob_days, elo_fallback_df=bridged_df)
     fatigue_states = _compute_causal_fatigue_states(
         raw_matches if raw_matches is not None else bridged_df,
         as_of_by_tour,
@@ -1292,6 +1469,35 @@ def build_v7_ratings_table(
                 dsl_val = round(min(365.0, max(0.0, float((as_of_ts - lmd_ts).days))), 1) if pd.notna(lmd_ts) else 365.0
             else:
                 dsl_val = 365.0
+            # Exact zero-drift M6_EloLag state & mu_bar_elo baselines, guaranteeing dt_d == 0 exact identity
+            has_dob = p_age is not None and math.isfinite(float(p_age))
+            if has_dob:
+                mb_o_val = rs.get("mu_bar_elo")
+                mb_o = float(mb_o_val) if (mb_o_val is not None and math.isfinite(float(mb_o_val))) else round(float(adp.eval_age_curve(tour, float(p_age))), 4)
+                mb_hard = float(rs["mu_bar_hard"]) if (rs.get("mu_bar_hard") is not None and math.isfinite(float(rs["mu_bar_hard"]))) else mb_o
+                mb_clay = float(rs["mu_bar_clay"]) if (rs.get("mu_bar_clay") is not None and math.isfinite(float(rs["mu_bar_clay"]))) else mb_o
+                mb_grass = float(rs["mu_bar_grass"]) if (rs.get("mu_bar_grass") is not None and math.isfinite(float(rs["mu_bar_grass"]))) else mb_o
+            else:
+                mb_o = mb_hard = mb_clay = mb_grass = None
+
+            st_o_raw = rs.get("elo_state_overall")
+            if st_o_raw is not None and math.isfinite(float(st_o_raw)):
+                st_o = float(st_o_raw)
+                st_hard = float(rs.get("elo_state_hard", st_o))
+                st_clay = float(rs.get("elo_state_clay", st_o))
+                st_grass = float(rs.get("elo_state_grass", st_o))
+                age_arg = float(p_age) if has_dob else None
+                elo_o = adp.project_elo_lag_as_of(st_o, 0.0, tour=tour, age_now=age_arg, mu_bar_elo=mb_o, alpha_lag=ELO_ELOLAG_ALPHA, mode=ELO_DECAY_MODE)
+                elo_hard = adp.project_elo_lag_as_of(st_hard, 0.0, tour=tour, age_now=age_arg, mu_bar_elo=mb_hard, alpha_lag=ELO_ELOLAG_ALPHA, mode=ELO_DECAY_MODE)
+                elo_clay = adp.project_elo_lag_as_of(st_clay, 0.0, tour=tour, age_now=age_arg, mu_bar_elo=mb_clay, alpha_lag=ELO_ELOLAG_ALPHA, mode=ELO_DECAY_MODE)
+                elo_grass = adp.project_elo_lag_as_of(st_grass, 0.0, tour=tour, age_now=age_arg, mu_bar_elo=mb_grass, alpha_lag=ELO_ELOLAG_ALPHA, mode=ELO_DECAY_MODE)
+            else:
+                st_o = st_hard = st_clay = st_grass = None
+                elo_o = rs.get("elo_overall")
+                elo_hard = rs.get("elo_hard", elo_o)
+                elo_clay = rs.get("elo_clay", elo_o)
+                elo_grass = rs.get("elo_grass", elo_o)
+
             rec_out: dict[str, Any] = {
                 "player_id": uid,
                 "player_name": uid2name.get(uid, uid),
@@ -1321,10 +1527,10 @@ def build_v7_ratings_table(
                 "prev_retired": int(fs.get("prev_retired", 0)),
                 "prev_match_3set": int(fs.get("prev_match_3set", 0)),
                 # Rich R1_L2_Offset_Lean player state
-                "elo_overall": rs.get("elo_overall"),
-                "elo_hard": rs.get("elo_hard", rs.get("elo_overall")),
-                "elo_clay": rs.get("elo_clay", rs.get("elo_overall")),
-                "elo_grass": rs.get("elo_grass", rs.get("elo_overall")),
+                "elo_overall": elo_o,
+                "elo_hard": elo_hard,
+                "elo_clay": elo_clay,
+                "elo_grass": elo_grass,
                 "set_elo": rs.get("set_elo"),
                 "game_elo": rs.get("game_elo"),
                 "n_prior": rs.get("n_prior"),
@@ -1362,6 +1568,15 @@ def build_v7_ratings_table(
                 "ratings_as_of": as_of_dt,
                 "data_freshness": data_freshness_json,
                 "updated_at": updated_at,
+                # Exact zero-drift M6_EloLag state & age-curve lag baselines (for future-date projection)
+                "elo_state_overall": st_o,
+                "elo_state_hard": st_hard,
+                "elo_state_clay": st_clay,
+                "elo_state_grass": st_grass,
+                "mu_bar_elo": mb_o,
+                "mu_bar_hard": mb_hard,
+                "mu_bar_clay": mb_clay,
+                "mu_bar_grass": mb_grass,
             }
             rows.append(rec_out)
 
@@ -1574,7 +1789,35 @@ def main() -> None:
         stale_fab = int(((sub["days_since_last"] < 30.0) & (real_dsl > 45)).sum())
         if stale_fab > 0:
             raise SystemExit(f"v7_ratings days_since_last fabrication FAIL: {tour} stale_fab={stale_fab}")
-        print(f"  [{tour.upper()}] {len(sub):,} active players (as of {sub['ratings_as_of'].iloc[0]}, Elo cov={100*elo_cov:.1f}%, kal_nan=0, fat_nan=0, stale_fab=0). Top 5:")
+        with_dob = sub[sub["player_age"].notna()]
+        mb_bad = int((~np.isfinite(with_dob["mu_bar_elo"].to_numpy(dtype=float))).sum()) if not with_dob.empty else 0
+        if mb_bad > 0:
+            raise SystemExit(f"v7_ratings mu_bar_elo NaN/Inf FAIL: {tour} mb_bad={mb_bad}")
+        with_elo = sub[sub["elo_overall"].notna()]
+        st_bad = int((~np.isfinite(with_elo["elo_state_overall"].to_numpy(dtype=float))).sum()) if not with_elo.empty else 0
+        if st_bad > 0:
+            raise SystemExit(f"v7_ratings elo_state_overall NaN/Inf FAIL: {tour} st_bad={st_bad}")
+        max_dt0_err = max(
+            (
+                abs(
+                    project_v7_elo_rating(
+                        float(r.elo_overall),
+                        0.0,
+                        tour=tour,
+                        age_last=(float(r.player_age) if pd.notna(r.player_age) else None),
+                        age_now=(float(r.player_age) if pd.notna(r.player_age) else None),
+                        elo_state=float(r.elo_state_overall),
+                        mu_bar_elo=(float(r.mu_bar_elo) if pd.notna(r.mu_bar_elo) else None),
+                    )
+                    - float(r.elo_overall)
+                )
+                for r in with_elo.itertuples(index=False)
+            ),
+            default=0.0,
+        )
+        if max_dt0_err >= 1e-6:
+            raise SystemExit(f"v7_ratings M6_EloLag dt=0 identity FAIL: {tour} max_err={max_dt0_err:.3e}")
+        print(f"  [{tour.upper()}] {len(sub):,} active players (as of {sub['ratings_as_of'].iloc[0]}, Elo cov={100*elo_cov:.1f}%, mu_bar_bad=0, dt0_err={max_dt0_err:.2e}, kal_nan=0, fat_nan=0, stale_fab=0). Top 5:")
         print(sub[["player_name", "ridge_bt_overall", "kal_mu", "kal_var", "elo_overall", "days_since_last", "matches_7d", "prev_retired"]].head(5).to_string(index=False))
 
     BLOG_DIR.mkdir(parents=True, exist_ok=True)

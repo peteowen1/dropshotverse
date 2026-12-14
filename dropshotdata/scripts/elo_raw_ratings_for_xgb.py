@@ -407,6 +407,36 @@ def run_elo_raw(
     return out
 
 
+def state_to_snapshot_df(state: dict[str, dict], max_date: str | None = None) -> pd.DataFrame:
+    """Convert `run_elo_raw(..., return_state=True)` state dict into a compact per-player DataFrame."""
+    overall = state["overall"]
+    surf = state["surf"]
+    mu_bar_o = state["mu_bar_o"]
+    mu_bar_s = state["mu_bar_s"]
+    n_all = state["n_all"]
+    last_all = state["last_all"]
+    rows = []
+    for uid, ro_val in overall.items():
+        tour = uid.split(":", 1)[0].lower() if ":" in uid else ""
+        mb_o = mu_bar_o.get(uid)
+        rows.append({
+            "uid": uid,
+            "tour": tour,
+            "elo_state_overall": float(ro_val),
+            "elo_state_hard": float(surf[(uid, "Hard")]) if (uid, "Hard") in surf else np.nan,
+            "elo_state_clay": float(surf[(uid, "Clay")]) if (uid, "Clay") in surf else np.nan,
+            "elo_state_grass": float(surf[(uid, "Grass")]) if (uid, "Grass") in surf else np.nan,
+            "mu_bar_elo": float(mb_o) if mb_o is not None else np.nan,
+            "mu_bar_hard": float(mu_bar_s[(uid, "Hard")]) if (uid, "Hard") in mu_bar_s else np.nan,
+            "mu_bar_clay": float(mu_bar_s[(uid, "Clay")]) if (uid, "Clay") in mu_bar_s else np.nan,
+            "mu_bar_grass": float(mu_bar_s[(uid, "Grass")]) if (uid, "Grass") in mu_bar_s else np.nan,
+            "n_prior": int(n_all.get(uid, 0)),
+            "last_match_day": int(last_all.get(uid, 0)),
+            "snapshot_max_date": max_date,
+        })
+    return pd.DataFrame(rows)
+
+
 def score(p: np.ndarray) -> float:
     p = np.clip(p, 1e-9, 1 - 1e-9)
     return float(-np.log(p).mean())

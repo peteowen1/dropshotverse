@@ -61,6 +61,13 @@ def r2_last_modified(name: str) -> datetime | None:
     return parsedate_to_datetime(lm).astimezone(timezone.utc) if lm else None
 
 
+SKIP_LEGACY_FILES = frozenset({
+    # Defunct Oct-26 pruned WTA event forecast artifacts (0 rows on R2; owned only by manual event-forecast.yml)
+    "upcoming_predictions.parquet",
+    "upcoming_pairwise.parquet",
+})
+
+
 def main() -> None:
     wrangler = shutil.which("wrangler")   # resolves the .cmd wrapper's real path on Windows -
                                           # avoids shell=True (and the injection risk that comes with it)
@@ -68,7 +75,7 @@ def main() -> None:
     if not wrangler:
         raise SystemExit("wrangler not found on PATH")
 
-    files = sorted(BLOG_DIR.glob("*.parquet"))
+    files = [f for f in sorted(BLOG_DIR.glob("*.parquet")) if f.name not in SKIP_LEGACY_FILES]
     if not files:
         raise SystemExit(f"No parquet files found in {BLOG_DIR} - run build_blog_data.py first")
 
