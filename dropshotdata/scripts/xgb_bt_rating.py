@@ -68,6 +68,7 @@ import numpy as np
 import pandas as pd
 import xgboost as xgb
 
+import _common
 import age_decay_projection as adp
 import elo_freshness
 import hierarchical_model as hm
@@ -230,12 +231,14 @@ def build_h2h_dict(field_uids_all: set[str]) -> dict[tuple[str, str], list]:
     mismatch, and should not be expected to show up in any metric.
     """
     h2h: dict[tuple[str, str], list] = {}
-    for tour in ("atp", "wta"):
-        elo = pd.read_parquet(ELO_RAW_PATH)
-        elo = elo[elo["tour"] == tour]
-        elo = elo[elo["winner_uid"].isin(field_uids_all) & elo["loser_uid"].isin(field_uids_all)]
-        for row in elo.itertuples():
-            h2h.setdefault((row.winner_uid, row.loser_uid), []).append(row.date)
+    elo = pd.read_parquet(ELO_RAW_PATH, columns=["date", "tour", "winner_uid", "loser_uid"])
+    elo = elo[
+        elo["tour"].isin(("atp", "wta"))
+        & elo["winner_uid"].isin(field_uids_all)
+        & elo["loser_uid"].isin(field_uids_all)
+    ]
+    for row in elo.itertuples(index=False):
+        h2h.setdefault((row.winner_uid, row.loser_uid), []).append(row.date)
     return h2h
 
 
@@ -281,7 +284,11 @@ def _latest_rating_lookup(path: str, tour: str, date0, field_uids: list[str],
     elo_overall_diff's own ro lookup below uses, reused for set/game Elo
     (both raw-ratings parquets share this date/tour/winner_uid/loser_uid
     schema, see set_elo_raw_for_xgb.py / game_elo_raw_for_xgb.py)."""
-    r = pd.read_parquet(path)
+    r = _common.read_parquet_pushdown(
+        path,
+        columns=["date", "tour", "level_file", "winner_uid", "loser_uid", winner_col, loser_col],
+        filters=[("tour", "==", tour), ("level_file", "==", "tour"), ("date", "<", date0)],
+    )
     r = r[(r["tour"] == tour) & (r["level_file"] == "tour") & (r["date"] < date0)]
     long_w = r[["date", "winner_uid", winner_col]].rename(columns={"winner_uid": "uid", winner_col: "rating"})
     long_l = r[["date", "loser_uid", loser_col]].rename(columns={"loser_uid": "uid", loser_col: "rating"})
@@ -295,7 +302,11 @@ def build_player_table(field_uids: list[str], tour: str, date0, surface: str,
     # A frozen set/game Elo beside a current overall Elo passed silently for
     # two months (F1). Checked once per file version per process.
     elo_freshness.check_once(ELO_RAW_PATH, SET_ELO_PATH, GAME_ELO_PATH)
-    elo = pd.read_parquet(ELO_RAW_PATH)
+    elo = _common.read_parquet_pushdown(
+        ELO_RAW_PATH,
+        columns=["date", "tour", "level_file", "surface", "winner_uid", "loser_uid", "ro_winner", "ro_loser", "rs_winner", "rs_loser"],
+        filters=[("date", "<", date0)],
+    )
     elo_any = elo[(elo["tour"] == tour) & (elo["date"] < date0)]
     elo_t = elo_any[elo_any["level_file"] == "tour"]
 

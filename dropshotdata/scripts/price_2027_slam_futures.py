@@ -124,11 +124,14 @@ EVENTS_2027: tuple[dict[str, Any], ...] = (
 # ---------------------------------------------------------------------------
 
 
+_LN10_OVER_400 = math.log(10.0) / 400.0
+
+
 def elo_win_prob_bo3(elo_diff: float | np.ndarray) -> float | np.ndarray:
     """Standard Elo BO3 win probability `1 / (1 + 10^(-diff / 400))`."""
     if isinstance(elo_diff, np.ndarray):
-        scaled = np.clip(-elo_diff / 400.0, -30.0, 30.0)
-        return 1.0 / (1.0 + np.power(10.0, scaled))
+        scaled = np.clip(-elo_diff * _LN10_OVER_400, -69.07755278982137, 69.07755278982137)
+        return 1.0 / (1.0 + np.exp(scaled))
     scaled_f = max(-30.0, min(30.0, -float(elo_diff) / 400.0))
     return 1.0 / (1.0 + (10.0 ** scaled_f))
 
@@ -315,6 +318,95 @@ def build_seeded_brackets(
     return brackets
 
 
+def _run_slam_mc_with_crn(
+    elos_arr: np.ndarray,
+    sigmas_arr: np.ndarray,
+    brackets: np.ndarray,
+    z: np.ndarray,
+    round_uniforms: list[np.ndarray],
+    *,
+    best_of: int,
+    elo_floor: float,
+) -> dict[str, np.ndarray]:
+    """Run one Slam MC scenario on shared CRN arrays (brackets, latent shocks z, round uniforms)."""
+    n_trials, n_players = brackets.shape
+    if np.any(sigmas_arr > 0.0):
+        elo_trial = np.maximum(float(elo_floor), elos_arr[None, :] + z * sigmas_arr[None, :])
+    else:
+        elo_trial = np.broadcast_to(elos_arr[None, :], (n_trials, n_players))
+
+    row_idx = np.arange(n_trials, dtype=np.int32)[:, None]
+    curr = brackets
+    qf_counts = np.zeros(n_players, dtype=np.int64)
+    sf_counts = np.zeros(n_players, dtype=np.int64)
+    f_counts = np.zeros(n_players, dtype=np.int64)
+    w_counts = np.zeros(n_players, dtype=np.int64)
+    is_bo5 = int(best_of) == 5
+
+    for u in round_uniforms:
+        a = curr[:, 0::2]
+        b = curr[:, 1::2]
+        diff = elo_trial[row_idx, a] - elo_trial[row_idx, b]
+        p3 = elo_win_prob_bo3(diff)
+        p_a = bo3_to_bo5(p3) if is_bo5 else p3
+        curr = np.where(u < p_a, a, b)
+
+        rem = curr.shape[1]
+        if rem == 8:
+            qf_counts = np.bincount(curr.ravel(), minlength=n_players)
+        elif rem == 4:
+            sf_counts = np.bincount(curr.ravel(), minlength=n_players)
+        elif rem == 2:
+            f_counts = np.bincount(curr.ravel(), minlength=n_players)
+        elif rem == 1:
+            w_counts = np.bincount(curr.ravel(), minlength=n_players)
+
+    inv_n = 1.0 / float(n_trials)
+    return {
+        "win_prob": w_counts * inv_n,
+        "final_prob": f_counts * inv_n,
+        "semi_prob": sf_counts * inv_n,
+        "qf_prob": qf_counts * inv_n,
+    }
+
+
+def _simulate_slam_mc_crn_batch(
+    scenarios: list[tuple[np.ndarray, np.ndarray]],
+    *,
+    best_of: int = 5,
+    seed_order: np.ndarray | None = None,
+    n_trials: int = DEFAULT_TRIALS,
+    rng_seed: int = DEFAULT_SEED,
+    n_seeds: int = N_SEEDS,
+    elo_floor: float = adp.ELO_FLOOR,
+) -> list[dict[str, np.ndarray]]:
+    """Run multiple Slam scenarios sharing one CRN draw (bit-identical to separate calls with same rng_seed)."""
+    n_players = len(scenarios[0][0])
+    if n_players & (n_players - 1) != 0 or n_players < 8:
+        raise ValueError(f"Draw size must be a power of 2 >= 8, got {n_players}")
+    seed_arr = np.arange(n_players, dtype=np.int32) if seed_order is None else np.asarray(seed_order, dtype=np.int32)
+    rng = np.random.default_rng(int(rng_seed))
+    brackets = build_seeded_brackets(n_players, seed_arr, n_trials, rng, n_seeds=n_seeds)
+    z = rng.standard_normal((n_trials, n_players))
+    round_uniforms: list[np.ndarray] = []
+    width = n_players
+    while width > 1:
+        width //= 2
+        round_uniforms.append(rng.random((n_trials, width)))
+    return [
+        _run_slam_mc_with_crn(
+            np.asarray(elos, dtype=np.float64),
+            np.asarray(sigmas, dtype=np.float64),
+            brackets,
+            z,
+            round_uniforms,
+            best_of=best_of,
+            elo_floor=elo_floor,
+        )
+        for elos, sigmas in scenarios
+    ]
+
+
 def simulate_slam_mc(
     elos: np.ndarray,
     sigmas: np.ndarray,
@@ -337,61 +429,17 @@ def simulate_slam_mc(
     """
     elos_arr = np.asarray(elos, dtype=np.float64)
     sigmas_arr = np.asarray(sigmas, dtype=np.float64)
-    n_players = len(elos_arr)
-    if n_players & (n_players - 1) != 0 or n_players < 8:
-        raise ValueError(f"Draw size must be a power of 2 >= 8, got {n_players}")
-    if len(sigmas_arr) != n_players:
+    if len(sigmas_arr) != len(elos_arr):
         raise ValueError("elos and sigmas must have identical length")
-
-    if seed_order is None:
-        seed_arr = np.arange(n_players, dtype=np.int32)
-    else:
-        seed_arr = np.asarray(seed_order, dtype=np.int32)
-
-    rng = np.random.default_rng(int(rng_seed))
-
-    # Draw brackets first, then latent skills, then round uniforms (deterministic CRN structure
-    # so comparing Age-Projected vs Frozen with the same rng_seed shares identical brackets & shocks!)
-    brackets = build_seeded_brackets(n_players, seed_arr, n_trials, rng, n_seeds=n_seeds)
-    z = rng.standard_normal((n_trials, n_players))
-    if np.any(sigmas_arr > 0.0):
-        elo_trial = np.maximum(float(elo_floor), elos_arr[None, :] + z * sigmas_arr[None, :])
-    else:
-        elo_trial = np.broadcast_to(elos_arr[None, :], (n_trials, n_players))
-
-    row_idx = np.arange(n_trials, dtype=np.int32)[:, None]
-    curr = brackets
-    qf_counts = np.zeros(n_players, dtype=np.int64)
-    sf_counts = np.zeros(n_players, dtype=np.int64)
-    f_counts = np.zeros(n_players, dtype=np.int64)
-    w_counts = np.zeros(n_players, dtype=np.int64)
-
-    while curr.shape[1] > 1:
-        a = curr[:, 0::2]
-        b = curr[:, 1::2]
-        diff = elo_trial[row_idx, a] - elo_trial[row_idx, b]
-        p3 = elo_win_prob_bo3(diff)
-        p_a = bo3_to_bo5(p3) if int(best_of) == 5 else p3
-        u = rng.random(p_a.shape)
-        curr = np.where(u < p_a, a, b)
-
-        rem = curr.shape[1]
-        if rem == 8:
-            qf_counts = np.bincount(curr.ravel(), minlength=n_players)
-        elif rem == 4:
-            sf_counts = np.bincount(curr.ravel(), minlength=n_players)
-        elif rem == 2:
-            f_counts = np.bincount(curr.ravel(), minlength=n_players)
-        elif rem == 1:
-            w_counts = np.bincount(curr.ravel(), minlength=n_players)
-
-    inv_n = 1.0 / float(n_trials)
-    return {
-        "win_prob": w_counts * inv_n,
-        "final_prob": f_counts * inv_n,
-        "semi_prob": sf_counts * inv_n,
-        "qf_prob": qf_counts * inv_n,
-    }
+    return _simulate_slam_mc_crn_batch(
+        [(elos_arr, sigmas_arr)],
+        best_of=best_of,
+        seed_order=seed_order,
+        n_trials=n_trials,
+        rng_seed=rng_seed,
+        n_seeds=n_seeds,
+        elo_floor=elo_floor,
+    )[0]
 
 
 def simulate_year_end_no1_mc(
@@ -527,14 +575,16 @@ def price_2027_futures(
             seed_order = np.arange(n_p, dtype=np.int32)
 
             if kind == "slam":
-                sim_age = simulate_slam_mc(
-                    elos_age, sigmas_h, best_of=best_of, seed_order=seed_order, n_trials=n_trials, rng_seed=ev_seed
-                )
-                sim_frz_diff = simulate_slam_mc(
-                    elos_frozen, sigmas_h, best_of=best_of, seed_order=seed_order, n_trials=n_trials, rng_seed=ev_seed
-                )
-                sim_frz_stat = simulate_slam_mc(
-                    elos_frozen, sigmas_zero, best_of=best_of, seed_order=seed_order, n_trials=n_trials, rng_seed=ev_seed
+                sim_age, sim_frz_diff, sim_frz_stat = _simulate_slam_mc_crn_batch(
+                    [
+                        (elos_age, sigmas_h),
+                        (elos_frozen, sigmas_h),
+                        (elos_frozen, sigmas_zero),
+                    ],
+                    best_of=best_of,
+                    seed_order=seed_order,
+                    n_trials=n_trials,
+                    rng_seed=ev_seed,
                 )
             else:
                 sim_age = simulate_year_end_no1_mc(elos_age, sigmas_h, n_trials=n_trials, rng_seed=ev_seed)

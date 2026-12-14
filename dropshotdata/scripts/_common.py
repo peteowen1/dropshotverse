@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 SCRIPTS = Path(__file__).resolve().parent
 # DROPSHOT_DATA_DIR lets a worktree or test run the scripts against another
@@ -21,3 +22,31 @@ RAW = DD / "raw"
 
 def log(m: str = "") -> None:
     print(m, flush=True)
+
+
+def read_parquet_pushdown(
+    path: Path | str,
+    *,
+    columns: list[str] | None = None,
+    filters: list[Any] | None = None,
+):
+    """Read Parquet with PyArrow column projection and row-group predicate pushdown."""
+    import pandas as pd
+
+    kwargs: dict[str, Any] = {}
+    if columns is not None:
+        kwargs["columns"] = columns
+    if filters:
+        try:
+            return pd.read_parquet(path, filters=filters, **kwargs)
+        except Exception:
+            pass
+    return pd.read_parquet(path, **kwargs)
+
+
+def write_snappy_parquet(df, path: Path | str, *, index: bool = False) -> Path:
+    """Write a DataFrame to Parquet enforcing SNAPPY compression (JS/hyparquet safe)."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(out, index=index, compression="snappy")
+    return out

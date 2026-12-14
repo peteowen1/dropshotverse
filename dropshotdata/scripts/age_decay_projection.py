@@ -131,53 +131,49 @@ class ConcaveAgeCurve:
             dx = self.knots[i] - self.knots[i - 1]
             vals[i] = vals[i - 1] + 0.5 * (self.slopes[i - 1] + self.slopes[i]) * dx
         self._raw_vals = tuple(vals)
+        # Precompute O(1) uniform-step lookup metadata when knots are evenly spaced
+        steps = [self.knots[i] - self.knots[i - 1] for i in range(1, len(self.knots))]
+        if steps and all(abs(st - steps[0]) < 1e-9 for st in steps):
+            self._uniform_step: float | None = float(steps[0])
+            self._inv_step: float = 1.0 / float(steps[0])
+        else:
+            self._uniform_step = None
+            self._inv_step = 0.0
         peak_val = self._eval_raw(self.peak_age)
         self.vals = tuple(v - peak_val for v in vals)
 
-    def _eval_raw(self, age: float) -> float:
+    def _eval_at(self, a: float, vals: tuple[float, ...]) -> float:
         k = self.knots
         s = self.slopes
-        v = self._raw_vals
-        if age <= k[0]:
-            return float(v[0] + s[0] * (age - k[0]))
-        if age >= k[-1]:
+        if a <= k[0]:
+            return float(vals[0] + s[0] * (a - k[0]))
+        if a >= k[-1]:
             s_end = min(0.0, s[-1])
-            return float(v[-1] + s_end * (age - k[-1]))
-        # Piecewise-linear slope integrated analytically -> piecewise-quadratic value
-        idx = 0
-        for j in range(len(k) - 1):
-            if age < k[j + 1]:
-                idx = j
-                break
+            return float(vals[-1] + s_end * (a - k[-1]))
+        if self._uniform_step is not None:
+            idx = int((a - k[0]) * self._inv_step)
+            if idx >= len(k) - 1:
+                idx = len(k) - 2
+            elif idx < 0:
+                idx = 0
         else:
             idx = len(k) - 2
-        dx = age - k[idx]
+            for j in range(len(k) - 1):
+                if a < k[j + 1]:
+                    idx = j
+                    break
+        dx = a - k[idx]
         seg = k[idx + 1] - k[idx]
         s_a = s[idx] + (s[idx + 1] - s[idx]) * (dx / seg)
-        return float(v[idx] + 0.5 * (s[idx] + s_a) * dx)
+        return float(vals[idx] + 0.5 * (s[idx] + s_a) * dx)
+
+    def _eval_raw(self, age: float) -> float:
+        return self._eval_at(float(age), self._raw_vals)
 
     def eval(self, age: float) -> float:
         """Evaluate curve (Elo vs peak <= 0), clamped smoothly to [AGE_MIN_CLAMP, AGE_MAX_CLAMP]."""
         a = min(AGE_MAX_CLAMP, max(AGE_MIN_CLAMP, float(age)))
-        k = self.knots
-        s = self.slopes
-        v = self.vals
-        if a <= k[0]:
-            return float(v[0] + s[0] * (a - k[0]))
-        if a >= k[-1]:
-            s_end = min(0.0, s[-1])
-            return float(v[-1] + s_end * (a - k[-1]))
-        idx = 0
-        for j in range(len(k) - 1):
-            if a < k[j + 1]:
-                idx = j
-                break
-        else:
-            idx = len(k) - 2
-        dx = a - k[idx]
-        seg = k[idx + 1] - k[idx]
-        s_a = s[idx] + (s[idx + 1] - s[idx]) * (dx / seg)
-        return float(v[idx] + 0.5 * (s[idx] + s_a) * dx)
+        return self._eval_at(a, self.vals)
 
 
 AGE_CURVES: dict[str, ConcaveAgeCurve] = {

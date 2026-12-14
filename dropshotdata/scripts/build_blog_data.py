@@ -41,6 +41,7 @@ import numpy as np
 import pandas as pd
 import xgboost as xgb
 
+import _common
 import bridge_tennismylife as bridge
 import hierarchical_model as hm
 import train_best_model as tbm
@@ -124,7 +125,11 @@ def build_active_pool(bridged_df: pd.DataFrame, tour: str, as_of: pd.Timestamp,
     if len(active) <= top_n:
         return sorted(set(active) | set(extra))
 
-    elo = pd.read_parquet(elo_path)
+    elo = _common.read_parquet_pushdown(
+        elo_path,
+        columns=["date", "tour", "level_file", "winner_uid", "loser_uid", "ro_winner", "ro_loser"],
+        filters=[("tour", "==", tour), ("level_file", "==", "tour"), ("date", "<", as_of)],
+    )
     elo_t = elo[(elo["tour"] == tour) & (elo["level_file"] == "tour") & (elo["date"] < as_of)]
     long_w = elo_t[["date", "winner_uid", "ro_winner"]].rename(columns={"winner_uid": "uid", "ro_winner": "ro"})
     long_l = elo_t[["date", "loser_uid", "ro_loser"]].rename(columns={"loser_uid": "uid", "ro_loser": "ro"})
