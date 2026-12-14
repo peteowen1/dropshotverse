@@ -363,21 +363,34 @@ def build_player_table(field_uids: list[str], tour: str, date0, surface: str,
         weeks_since_last = (date0 - last_date).days / 7.0 if last_date is not None else np.nan
         state = hier_snapshot.get(uid, hm.PlayerState())
         age = latest_age_at(age_table, uid, date0)
-        # Project stored ratings forward to date0 via M6 hybrid layoff decay + concave age curve
-        # using all-surface last match date; missing DOB falls back cleanly to delta_age = 0.0.
+        # Project stored M6_EloLag ratings forward to date0 via M6 layoff decay + concave age curve
+        # (alpha_age=M6_ELOLAG_ALPHA=1.0) using all-surface last match date; missing DOB falls back
+        # cleanly to delta_age = 0.0 without double-counting the pre-baked M6_EloLag shift.
         ref_dt = last_any_dt.get(uid, last_date)
         if ref_dt is not None and pd.notna(ref_dt):
             gap_d = max(0.0, float((date0 - ref_dt).days))
             age_now_real = age if (uid in known_age_uids) else None
             if gap_d > 0.0:
                 if uid in latest_ro.index:
-                    ro = adp.project_elo_as_of(ro, gap_d, tour=tour, age_now=age_now_real, zero_drift=True)
+                    ro = adp.project_elo_as_of(
+                        ro, gap_d, tour=tour, age_now=age_now_real,
+                        alpha_age=adp.M6_ELOLAG_ALPHA, zero_drift=True,
+                    )
                 if uid in latest_rs.index:
-                    rs = adp.project_elo_as_of(rs, gap_d, tour=tour, age_now=age_now_real, zero_drift=True)
+                    rs = adp.project_elo_as_of(
+                        rs, gap_d, tour=tour, age_now=age_now_real,
+                        alpha_age=adp.M6_ELOLAG_ALPHA, zero_drift=True,
+                    )
                 if uid in latest_set_elo.index:
-                    set_elo = adp.project_elo_as_of(set_elo, gap_d, tour=tour, age_now=age_now_real, zero_drift=True)
+                    set_elo = adp.project_elo_as_of(
+                        set_elo, gap_d, tour=tour, age_now=age_now_real,
+                        alpha_age=adp.M6_ELOLAG_ALPHA, zero_drift=True,
+                    )
                 if uid in latest_game_elo.index:
-                    game_elo = adp.project_elo_as_of(game_elo, gap_d, tour=tour, age_now=age_now_real, zero_drift=True)
+                    game_elo = adp.project_elo_as_of(
+                        game_elo, gap_d, tour=tour, age_now=age_now_real,
+                        alpha_age=adp.M6_ELOLAG_ALPHA, zero_drift=True,
+                    )
         serve_form = float(latest_form.loc[uid, "serve_form"]) if uid in latest_form.index else np.nan
         return_form = float(latest_form.loc[uid, "return_form"]) if uid in latest_form.index else np.nan
         rows.append({"uid": uid, "ro": ro, "rs": rs, "set_elo": set_elo, "game_elo": game_elo,
@@ -554,7 +567,7 @@ def main() -> None:
 
     df = pd.DataFrame(rows_out)
     out_path = SCRATCH / "xgb_bt_ratings_16tournaments.parquet"
-    df.to_parquet(out_path)
+    df.to_parquet(out_path, compression="snappy")
     log(f"\nsaved {len(df):,} rows -> {out_path}")
     log(f"mean |L_ij + L_ji| across all pairs/tournaments (BT-consistency check, 0=perfectly consistent): "
         f"{df.groupby('tourney_id')['asym'].first().mean():.4f}")

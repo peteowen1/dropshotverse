@@ -144,12 +144,22 @@ def test_zero_drift_active_young_player_and_all_surface_layoff_dt() -> None:
     # Born 2002-01-01 (~23-24yo: pre-peak, active every ~40d < 57.75d grace)
     t0 = pd.Timestamp("1970-01-01")
     dob_map = {f"atp:{k}": int((pd.Timestamp("2002-01-01") - t0).days) for k in range(1, 6)}
-    res = elo_xgb.run_elo_raw(df, blend=0.0, decay=0.3, dob_days=dob_map)
+    res, state = elo_xgb.run_elo_raw(df, blend=0.0, decay=0.3, dob_days=dob_map, return_state=True)
     rs_after_m0 = 1500.0 + elo_xgb.k_factor(0) * 0.5
+    # Before m9, underlying Grass state had ZERO off-season decay; prediction-time M6_EloLag adds
+    # exact pre-peak maturation lift mu(age_m9) - mu(age_m0) > 0 without contaminating underlying state.
+    age_m0 = (dates[0] - pd.Timestamp("2002-01-01")).days / adp.DAYS_PER_YEAR
+    age_m9 = (dates[9] - pd.Timestamp("2002-01-01")).days / adp.DAYS_PER_YEAR
+    expected_lag_m9 = adp.M6_ELOLAG_ALPHA * (adp.eval_age_curve("atp", age_m9) - adp.eval_age_curve("atp", age_m0))
     rs_before_m9 = float(res["rs_winner"].iloc[9])
-    assert abs(rs_before_m9 - rs_after_m0) < 1e-9, (
-        f"Active player's Grass Elo falsely decayed over off-season: {rs_before_m9:.2f} vs {rs_after_m0:.2f}"
+    assert expected_lag_m9 > 15.0
+    assert abs(rs_before_m9 - (rs_after_m0 + expected_lag_m9)) < 1e-9, (
+        f"Active player's Grass Elo mismatch under M6_EloLag: {rs_before_m9:.2f} vs {rs_after_m0 + expected_lag_m9:.2f}"
     )
+    # Underlying zero-drift state after m9 updates purely from rs_after_m0 (zero age drift injected)
+    p_s9 = 1.0 / (1.0 + 10.0 ** (-(rs_after_m0 - 1500.0) / 400.0))
+    expected_surf_after_m9 = rs_after_m0 + elo_xgb.k_factor(1) * (1.0 - p_s9)
+    assert abs(state["surf"][("atp:1", "Grass")] - expected_surf_after_m9) < 1e-9
 
 
 def test_price_v7_matchup_future_layoff_differentiates_young_vs_veteran_antisymmetrically() -> None:
@@ -197,3 +207,174 @@ def test_price_v7_matchup_future_layoff_differentiates_young_vs_veteran_antisymm
     r_vy = ev7.price_v7_matchup(p_vet, p_young, tour="wta", surface="Hard", best_of=3, match_date="2027-03-27")
     assert r_yv["p_win_1"] > 0.55
     assert abs(r_yv["p_win_1"] + r_vy["p_win_1"] - 1.0) < 1e-12
+
+
+def test_mu_bar_elo_lag_tracking_and_effective_eta() -> None:
+    """Verify exact Elo linear learning rate eta and mu_bar_elo lag tracking."""
+    # Exact formula & symmetry in p vs 1-p
+    eta_50 = adp.elo_effective_eta(16.0, 0.5)
+    assert abs(eta_50 - (16.0 * 0.25 * adp.ELO_TO_LOGIT)) < 1e-12
+    assert abs(adp.elo_effective_eta(24.0, 0.75) - adp.elo_effective_eta(24.0, 0.25)) < 1e-12
+    # Cap at ELOLAG_ETA_CAP (0.5) for very large debut K
+    assert adp.elo_effective_eta(1000.0, 0.5) == adp.ELOLAG_ETA_CAP
+
+    # First valid observation initializes mu_bar_elo to mu(age_0); missing age leaves unchanged
+    mb0 = adp.update_mu_bar_elo(None, 32.0, 16.0, 0.70, tour="atp")
+    assert mb0 is not None and abs(mb0 - adp.eval_age_curve("atp", 32.0)) < 1e-12
+    assert adp.update_mu_bar_elo(mb0, None, 16.0, 0.70, tour="atp") == mb0
+    assert adp.update_mu_bar_elo(mb0, float("nan"), 16.0, 0.70, tour="atp") == mb0
+
+    # Advancing a veteran from age 32.0 -> 38.5 at established K=16 (~35 matches/yr, p~0.75):
+    # mu_bar_elo lags ~1.5-2.0 years behind current age, giving a Djokovic-like ~-60 Elo lag shift!
+    mb = mb0
+    n_matches = 228  # ~6.5 years at 35 matches/yr
+    for i in range(1, n_matches + 1):
+        age_i = 32.0 + 6.5 * (i / n_matches)
+        mb = adp.update_mu_bar_elo(mb, age_i, 16.0, 0.75, tour="atp")
+    djok_lag = adp.elo_lag_delta("atp", 38.5, mb)
+    assert -85.0 < djok_lag < -40.0, f"Expected Djokovic-like ~-60 Elo lag, got {djok_lag:.1f}"
+
+    # Active 20yo climber (18.0 -> 20.5, ~40 matches/yr, K stepping down from debut):
+    # mu_bar_elo lags behind current age on the rising side -> positive prediction-time lift!
+    mb_y = None
+    for i in range(100):
+        age_i = 18.0 + 2.5 * (i / 99.0)
+        k_i = elo_xgb.k_factor(i)
+        mb_y = adp.update_mu_bar_elo(mb_y, age_i, k_i, 0.55, tour="atp")
+    young_lag = adp.elo_lag_delta("atp", 20.5, mb_y)
+    # Higher K-factor at n=100 (~39 vs veteran K_MIN=16) tracks faster (~0.45yr lag -> ~+17 Elo)
+    assert 10.0 < young_lag < 30.0, f"Expected positive climber lag lift (+10..+30 Elo), got {young_lag:.1f}"
+
+
+def test_zero_drift_elo_pool_stability_in_run_elo_raw() -> None:
+    """Underlying Elo pool under M6_EloLag has EXACT zero age drift vs pure M6_ZeroDrift."""
+    t0 = pd.Timestamp("1970-01-01")
+    # 60 matches over 4 years across young (20yo), peak (28yo), and veteran (38yo) players
+    dates = pd.date_range("2022-01-10", periods=60, freq="21D")
+    uids = ["atp:young1", "atp:young2", "atp:peak1", "atp:peak2", "atp:vet1", "atp:vet2"]
+    dob_map = {
+        "atp:young1": int((pd.Timestamp("2004-01-01") - t0).days),
+        "atp:young2": int((pd.Timestamp("2004-06-01") - t0).days),
+        "atp:peak1": int((pd.Timestamp("1996-01-01") - t0).days),
+        "atp:peak2": int((pd.Timestamp("1996-06-01") - t0).days),
+        "atp:vet1": int((pd.Timestamp("1986-01-01") - t0).days),
+        "atp:vet2": int((pd.Timestamp("1986-06-01") - t0).days),
+    }
+    rows = []
+    for k, dt in enumerate(dates):
+        w = uids[k % len(uids)]
+        l = uids[(k + 1 + (k // len(uids)) % 4) % len(uids)]
+        if w == l:
+            l = uids[(k + 2) % len(uids)]
+        rows.append({
+            "date": dt,
+            "tour": "atp",
+            "level_file": "tour",
+            "surface": "Hard" if k % 2 == 0 else "Clay",
+            "round": "R32",
+            "best_of": 3,
+            "winner_uid": w,
+            "loser_uid": l,
+            "winner_name": w,
+            "loser_name": l,
+        })
+    df = pd.DataFrame(rows)
+
+    res_lag, st_lag = elo_xgb.run_elo_raw(df, blend=0.0, decay=0.3, dob_days=dob_map, alpha_lag=1.0, return_state=True)
+    res_zero, st_zero = elo_xgb.run_elo_raw(df, blend=0.0, decay=0.3, dob_days=dob_map, alpha_lag=0.0, return_state=True)
+
+    # Underlying zero-drift Elo states must be BIT-FOR-BIT identical (exact zero age drift in pool!)
+    for u in uids:
+        assert abs(st_lag["overall"][u] - st_zero["overall"][u]) < 1e-12
+    for key in st_lag["surf"]:
+        assert abs(st_lag["surf"][key] - st_zero["surf"][key]) < 1e-12
+
+    # Meanwhile, prediction-time ratings differentiate rising young (+) vs declining veteran (-)
+    last_young_pred = float(res_lag.loc[res_lag["winner_uid"] == "atp:young1", "ro_winner"].iloc[-1])
+    last_young_zero = float(res_zero.loc[res_zero["winner_uid"] == "atp:young1", "ro_winner"].iloc[-1])
+    last_vet_pred = float(res_lag.loc[res_lag["winner_uid"] == "atp:vet1", "ro_winner"].iloc[-1])
+    last_vet_zero = float(res_zero.loc[res_zero["winner_uid"] == "atp:vet1", "ro_winner"].iloc[-1])
+    assert last_young_pred > last_young_zero + 10.0
+    assert last_vet_pred < last_vet_zero - 10.0
+
+
+def test_m6_elolag_active_veteran_vs_climber_vs_osaka_maternity_and_missing_dob() -> None:
+    """Compare M6_EloLag across active 38yo veteran, active 20yo climber, 26yo Osaka returner, and missing DOB."""
+    # Active (days_gap == 0.0): veteran gets negative lag shift, climber gets positive lift, missing DOB gets 0.0
+    mb_vet = adp.eval_age_curve("atp", 36.8)  # ~1.7yr Elo lag for 38.5yo veteran (Djokovic-like)
+    mb_young = adp.eval_age_curve("atp", 19.0)  # ~1.5yr Elo lag for 20.5yo climber
+    r_vet = adp.project_elo_lag_as_of(2300.0, 0.0, tour="atp", age_now=38.5, mu_bar_elo=mb_vet)
+    r_young = adp.project_elo_lag_as_of(2300.0, 0.0, tour="atp", age_now=20.5, mu_bar_elo=mb_young)
+    r_nodob = adp.project_elo_lag_as_of(2300.0, 0.0, tour="atp", age_now=None, mu_bar_elo=mb_vet)
+    r_nomubar = adp.project_elo_lag_as_of(2300.0, 0.0, tour="atp", age_now=38.5, mu_bar_elo=None)
+
+    assert -75.0 < (r_vet - 2300.0) < -45.0
+    assert (r_young - 2300.0) > 40.0
+    assert r_nodob == 2300.0
+    assert r_nomubar == 2300.0
+
+    # 26yo WTA maternity returner (Naomi Osaka: 450d layoff, pre-layoff mu_bar ~ age 23.8 -> returning at 26.0)
+    # vs 40yo WTA veteran returning from identical 450d layoff (mu_bar ~ age 37.3 -> returning at 40.0)
+    mb_osaka = adp.eval_age_curve("wta", 23.8)
+    mb_vet40 = adp.eval_age_curve("wta", 37.3)
+    osaka = adp.project_elo_lag_as_of(2250.0, 450.0, tour="wta", age_now=26.0, mu_bar_elo=mb_osaka)
+    no_dob_450 = adp.project_elo_lag_as_of(2250.0, 450.0, tour="wta", age_now=None, mu_bar_elo=mb_osaka)
+    vet40 = adp.project_elo_lag_as_of(2250.0, 450.0, tour="wta", age_now=40.0, mu_bar_elo=mb_vet40)
+    layoff_only = adp.layoff_decay_only(2250.0, 450.0, mode="m6")
+    assert abs(no_dob_450 - layoff_only) < 1e-12
+    assert osaka > no_dob_450 > vet40
+    assert (osaka - vet40) > 75.0
+
+    # Bounded asymptotic floor even for extreme age + layoff
+    r_extreme = adp.project_elo_lag_as_of(1100.0, 5000.0, tour="atp", age_now=52.0, mu_bar_elo=0.0)
+    assert math.isfinite(r_extreme) and r_extreme == adp.ELO_FLOOR
+
+    # Missing DOB in run_elo_raw collapses M6_EloLag identically to M6_ZeroDrift
+    df_min = pd.DataFrame({
+        "date": pd.to_datetime(["2025-01-01", "2026-03-01"]),
+        "tour": ["atp", "atp"],
+        "level_file": ["tour", "tour"],
+        "surface": ["Hard", "Hard"],
+        "round": ["R32", "R32"],
+        "best_of": [3, 3],
+        "winner_uid": ["atp:1", "atp:1"],
+        "loser_uid": ["atp:2", "atp:2"],
+        "winner_name": ["A", "A"],
+        "loser_name": ["B", "B"],
+    })
+    r_a = elo_xgb.run_elo_raw(df_min, blend=0.0, decay=0.3, dob_days={}, alpha_lag=1.0)
+    r_b = elo_xgb.run_elo_raw(df_min, blend=0.0, decay=0.3, dob_days={}, alpha_lag=0.0)
+    assert (r_a["ro_winner"] - r_b["ro_winner"]).abs().max() < 1e-12
+    assert (r_a["p_winner_recomputed"] - r_b["p_winner_recomputed"]).abs().max() < 1e-12
+
+
+def test_project_12m_futures_elo_curves_slopes_and_fallbacks() -> None:
+    """Verify Tune-fitted 12-month futures helper across ages, tours, horizons, and missing DOB."""
+    # Exact Tune-fitted formula at horizon_yr=1.0 for ATP (beta=1.6004) and WTA (beta=1.4951)
+    for tour, age in (("atp", 20.0), ("atp", 37.0), ("wta", 20.0), ("wta", 37.0)):
+        p = adp.FUTURES_12M_PARAMS[tour]
+        d_mu = adp.eval_age_curve(tour, age + 1.0) - adp.eval_age_curve(tour, age)
+        expected = p["intercept"] + p["slope_elo"] * 2100.0 + p["beta_age"] * d_mu
+        got = adp.project_12m_futures_elo(2100.0, age, tour=tour)
+        assert abs(got - expected) < 1e-9
+
+    # Young riser > peak > aging veteran at identical starting Elo (both tours)
+    for tour in ("atp", "wta"):
+        y_20 = adp.project_12m_futures_elo(2000.0, 20.0, tour=tour)
+        p_29 = adp.project_12m_futures_elo(2000.0, 29.0, tour=tour)
+        v_37 = adp.project_12m_futures_elo(2000.0, 37.0, tour=tour)
+        assert y_20 > p_29 > v_37
+        assert y_20 > 2020.0
+    # ATP 37yo veteran at 2250 Elo drops substantially over 12 months
+    atp_vet = adp.project_12m_futures_elo(2250.0, 37.0, tour="atp")
+    assert atp_vet < 2200.0
+
+    # Horizon 0 is identity; missing DOB falls back cleanly to Tune unconditional mean reversion
+    assert adp.project_12m_futures_elo(2150.0, 25.0, tour="atp", horizon_yr=0.0) == 2150.0
+    p_atp = adp.FUTURES_12M_PARAMS["atp"]
+    expected_nodob = p_atp["base_intercept"] + p_atp["base_slope_elo"] * 2150.0
+    assert abs(adp.project_12m_futures_elo(2150.0, None, tour="atp") - expected_nodob) < 1e-9
+    assert abs(adp.project_12m_futures_elo(2150.0, float("nan"), tour="atp") - expected_nodob) < 1e-9
+
+    # Floor respected for extreme inputs
+    assert adp.project_12m_futures_elo(820.0, 44.0, tour="atp", horizon_yr=3.0) == adp.ELO_FLOOR
