@@ -378,3 +378,144 @@ def test_project_12m_futures_elo_curves_slopes_and_fallbacks() -> None:
 
     # Floor respected for extreme inputs
     assert adp.project_12m_futures_elo(820.0, 44.0, tour="atp", horizon_yr=3.0) == adp.ELO_FLOOR
+
+
+def test_v7_ratings_emits_mu_bar_elo_and_projects_exact_m6_elolag_zero_double_count(tmp_path, monkeypatch) -> None:
+    """Verify v7_ratings emits mu_bar_elo + elo_state_*, dt=0 identity (<1e-6), and exact M6_EloLag future projection."""
+    # Seed a tiny synthetic Sackmann players CSV (2 players with DOB, 1 player missing DOB)
+    raw_atp = tmp_path / "dd" / "raw" / "github" / "atp"
+    raw_atp.mkdir(parents=True)
+    (raw_atp / "atp_players.csv").write_text(
+        "player_id,dob\n"
+        "101,19880101\n"   # Veteran (~38yo in 2026)
+        "102,20060101\n"   # Young climber (~20yo in 2026)
+        "103,\n",          # Missing DOB
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ev7, "DD", tmp_path / "dd")
+    monkeypatch.setattr(ev7, "SCRATCH_DIR", tmp_path / "scratch")
+
+    # Build a multi-year synthetic match sequence so veteran & young climber both accumulate non-zero Elo lag
+    dates = pd.date_range("2022-01-10", "2026-06-15", periods=24)
+    rows = []
+    for k, dt in enumerate(dates):
+        if k % 3 == 0:
+            w, l, wn, ln = (101, 102, "Vet", "Young")
+        elif k % 3 == 1:
+            w, l, wn, ln = (102, 103, "Young", "NoDob")
+        else:
+            w, l, wn, ln = (101, 103, "Vet", "NoDob")
+        rows.append({
+            "tour": "atp",
+            "tourney_date": int(dt.strftime("%Y%m%d")),
+            "date": dt,
+            "surface": ("Hard" if k % 2 == 0 else "Clay"),
+            "level_file": "tour",
+            "tourney_level": "A",
+            "best_of": 3,
+            "round": "R32",
+            "score": "6-4 6-3",
+            "winner_id": w,
+            "loser_id": l,
+            "winner_uid": f"atp:{w}",
+            "loser_uid": f"atp:{l}",
+            "winner_name": wn,
+            "loser_name": ln,
+        })
+    df_matches = pd.DataFrame(rows)
+    tbl = ev7.build_v7_ratings_table(df_matches, raw_matches=df_matches).set_index("player_id")
+
+    # 1. All 8 new M6_EloLag state columns exist alongside all 65 legacy columns (73 total)
+    new_cols = (
+        "elo_state_overall", "elo_state_hard", "elo_state_clay", "elo_state_grass",
+        "mu_bar_elo", "mu_bar_hard", "mu_bar_clay", "mu_bar_grass",
+    )
+    for c in new_cols:
+        assert c in tbl.columns, f"Missing column {c}"
+    assert len(tbl.columns) + 1 >= 73  # +1 for player_id index
+
+    # 2. 0 NaN/Inf on mu_bar_elo for players with DOB; graceful NaN for missing DOB
+    vet = tbl.loc["atp:101"]
+    young = tbl.loc["atp:102"]
+    nodob = tbl.loc["atp:103"]
+    assert pd.notna(vet["mu_bar_elo"]) and math.isfinite(float(vet["mu_bar_elo"]))
+    assert pd.notna(young["mu_bar_elo"]) and math.isfinite(float(young["mu_bar_elo"]))
+    assert pd.isna(nodob["player_age"]) and pd.isna(nodob["mu_bar_elo"])
+    assert abs(float(nodob["elo_overall"]) - float(nodob["elo_state_overall"])) < 1e-12
+
+    # 3. Veteran's stored elo_overall sits strictly BELOW zero-drift elo_state_overall (negative lag),
+    #    while young climber's sits strictly ABOVE zero-drift elo_state_overall (positive maturation lag)
+    assert float(vet["elo_overall"]) < float(vet["elo_state_overall"]) - 5.0
+    assert float(young["elo_overall"]) > float(young["elo_state_overall"]) + 5.0
+
+    # 4. Exact dt_d == 0 identity (< 1e-6) across overall + all surfaces (ZERO double-counting!)
+    for uid in ("atp:101", "atp:102", "atp:103"):
+        row = tbl.loc[uid]
+        age_v = float(row["player_age"]) if pd.notna(row["player_age"]) else None
+        for val_c, st_c, mb_c in (
+            ("elo_overall", "elo_state_overall", "mu_bar_elo"),
+            ("elo_hard", "elo_state_hard", "mu_bar_hard"),
+            ("elo_clay", "elo_state_clay", "mu_bar_clay"),
+            ("elo_grass", "elo_state_grass", "mu_bar_grass"),
+        ):
+            proj_0 = ev7.project_v7_elo_rating(
+                float(row[val_c]),
+                0.0,
+                tour="atp",
+                age_last=age_v,
+                age_now=age_v,
+                elo_state=float(row[st_c]),
+                mu_bar_elo=(float(row[mb_c]) if pd.notna(row[mb_c]) else None),
+            )
+            assert abs(proj_0 - float(row[val_c])) < 1e-6, f"{uid} {val_c}: dt=0 mismatch {proj_0} vs {row[val_c]}"
+
+    # 5. Exact M6_EloLag future-date projection (dt_d = 180d) matches project_elo_lag_as_of bit-for-bit
+    dt_fut = 180.0
+    for uid in ("atp:101", "atp:102", "atp:103"):
+        row = tbl.loc[uid]
+        age_last = float(row["player_age"]) if pd.notna(row["player_age"]) else None
+        age_now = (age_last + dt_fut / adp.DAYS_PER_YEAR) if age_last is not None else None
+        mb = float(row["mu_bar_elo"]) if pd.notna(row["mu_bar_elo"]) else None
+        got = ev7.project_v7_elo_rating(
+            float(row["elo_overall"]),
+            dt_fut,
+            tour="atp",
+            age_last=age_last,
+            age_now=age_now,
+            elo_state=float(row["elo_state_overall"]),
+            mu_bar_elo=mb,
+        )
+        expected = adp.project_elo_lag_as_of(
+            float(row["elo_state_overall"]),
+            dt_fut,
+            tour="atp",
+            age_now=age_now,
+            mu_bar_elo=mb,
+            alpha_lag=ev7.ELO_ELOLAG_ALPHA,
+            mode=ev7.ELO_DECAY_MODE,
+        )
+        assert abs(got - expected) < 1e-12
+
+    # 6. Legacy fallback without elo_state_overall NEVER double-counts at dt_d == 0 even if mu_bar_elo is passed
+    legacy_0 = ev7.project_v7_elo_rating(
+        float(vet["elo_overall"]),
+        0.0,
+        tour="atp",
+        age_last=float(vet["player_age"]),
+        age_now=float(vet["player_age"]),
+        elo_state=None,
+        mu_bar_elo=float(vet["mu_bar_elo"]),
+    )
+    assert abs(legacy_0 - float(vet["elo_overall"])) < 1e-12
+
+    # 7. End-to-end price_v7_matchup antisymmetry with full v7_ratings state rows at dt=0 and dt=365d
+    r_vet = vet.to_dict()
+    r_young = young.to_dict()
+    for mdate in ("2026-06-15", "2027-06-15"):
+        p_vy = ev7.price_v7_matchup(r_vet, r_young, tour="atp", surface="Hard", best_of=3, match_date=mdate)
+        p_yv = ev7.price_v7_matchup(r_young, r_vet, tour="atp", surface="Hard", best_of=3, match_date=mdate)
+        assert abs(p_vy["p_win_1"] + p_yv["p_win_1"] - 1.0) < 1e-12
+    # Over 365 future days, young climber gains relative to 38yo veteran
+    p_now = ev7.price_v7_matchup(r_young, r_vet, tour="atp", surface="Hard", best_of=3, match_date="2026-06-15")
+    p_1yr = ev7.price_v7_matchup(r_young, r_vet, tour="atp", surface="Hard", best_of=3, match_date="2027-06-15")
+    assert p_1yr["p_win_1"] > p_now["p_win_1"]

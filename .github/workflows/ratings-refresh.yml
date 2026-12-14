@@ -135,6 +135,8 @@ jobs:
           v7 = pd.read_parquet("dropshotdata/blog/v7_ratings.parquet")
           req = {
               "ridge_bt_overall", "elo_overall", "rsr_a", "set_elo",
+              "elo_state_overall", "elo_state_hard", "elo_state_clay", "elo_state_grass",
+              "mu_bar_elo", "mu_bar_hard", "mu_bar_clay", "mu_bar_grass",
               "kal_mu", "kal_var", "days_since_last", "matches_7d", "prev_retired", "prev_match_3set",
               "data_freshness",
           }
