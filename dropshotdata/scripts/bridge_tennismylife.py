@@ -282,13 +282,22 @@ def synthetic_id(name: str) -> int:
     return 900_000_000 + h
 
 
-def _archive_names(tour: str) -> pd.DataFrame:
+_ARCHIVE_NAMES_CACHE: dict[tuple[str, str, int, int], pd.DataFrame] = {}
+_NAME_TO_ID_CACHE: dict[tuple[str, str, int], dict[str, int]] = {}
+_LOOSE_NAME_TO_ID_CACHE: dict[tuple[str, str, int, int], dict[str, int]] = {}
+
+
+def _archive_names(tour: str, min_year: int = 1995) -> pd.DataFrame:
     """Every (name, id, year) in the frozen Sackmann archive (`<= 2025`) across
     tour-level, qual_chall, qual_itf, and futures files, in deterministic order.
     """
+    cache_key = (str(DD), tour, int(min_year), int(FIRST_TML_SEASON))
+    cached = _ARCHIVE_NAMES_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     frames = []
     for suffix in ("", "_qual_chall", "_qual_itf", "_futures"):
-        for year in range(1995, FIRST_TML_SEASON):
+        for year in range(int(min_year), FIRST_TML_SEASON):
             p = DD / f"raw/github/{tour}/{tour}_matches{suffix}_{year}.csv"
             if not p.exists():
                 continue
@@ -302,24 +311,31 @@ def _archive_names(tour: str) -> pd.DataFrame:
                 continue
             if f.empty:
                 continue
-            f["year"] = year
-            frames.append(f)
+            names = np.column_stack([f["winner_name"].values, f["loser_name"].values]).ravel()
+            ids = np.column_stack([f["winner_id"].values, f["loser_id"].values]).ravel()
+            ok = pd.notna(ids) & pd.notna(names)
+            if not ok.any():
+                continue
+            sub = pd.DataFrame({"name": names[ok], "id": ids[ok], "year": np.int16(year)})
+            # Deduplicating within each file keeping last occurrence preserves exact
+            # global last-occurrence and (name, id) set semantics while cutting rows ~20x.
+            sub = sub.drop_duplicates(subset=["name", "id"], keep="last")
+            frames.append(sub)
     if not frames:
-        return pd.DataFrame({"name": [], "id": [], "year": []})
-    df = pd.concat(frames, ignore_index=True)
-    long = pd.DataFrame(
-        {
-            "name": np.column_stack([df["winner_name"].values, df["loser_name"].values]).ravel(),
-            "id": np.column_stack([df["winner_id"].values, df["loser_id"].values]).ravel(),
-            "year": np.repeat(df["year"].values, 2),
-        }
-    )
-    return long[pd.notna(long["id"]) & pd.notna(long["name"])]
+        res = pd.DataFrame({"name": [], "id": [], "year": []})
+    else:
+        res = pd.concat(frames, ignore_index=True)
+    _ARCHIVE_NAMES_CACHE[cache_key] = res
+    return res
 
 
 def build_name_to_id(tour: str) -> dict[str, int]:
     """Frozen archive's winner_name/loser_name -> winner_id/loser_id (last occurrence wins)."""
-    long = _archive_names(tour)
+    cache_key = (str(DD), tour, int(FIRST_TML_SEASON))
+    cached = _NAME_TO_ID_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+    long = _archive_names(tour, min_year=1995)
     name_to_id: dict[str, int] = {}
     if len(long):
         uniq = pd.Series(long["name"].unique())
@@ -330,7 +346,8 @@ def build_name_to_id(tour: str) -> dict[str, int]:
     for alias_key, archive_key in MANUAL_NAME_OVERRIDES.items():
         if archive_key in name_to_id:
             name_to_id[alias_key] = name_to_id[archive_key]
-    return name_to_id
+    _NAME_TO_ID_CACHE[cache_key] = name_to_id
+    return dict(name_to_id)
 
 
 def build_loose_name_to_id(tour: str) -> dict[str, int]:
@@ -338,14 +355,23 @@ def build_loose_name_to_id(tour: str) -> dict[str, int]:
 
     Any key reaching more than one archive id is dropped (collision-safe).
     """
-    long = _archive_names(tour)
+    cache_key = (str(DD), tour, int(LOOSE_MIN_YEAR), int(FIRST_TML_SEASON))
+    cached = _LOOSE_NAME_TO_ID_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+    # Reuse already-cached full archive if available; otherwise scan only LOOSE_MIN_YEAR..2025
+    full_cached = _ARCHIVE_NAMES_CACHE.get((str(DD), tour, 1995, int(FIRST_TML_SEASON)))
+    long = full_cached if full_cached is not None else _archive_names(tour, min_year=LOOSE_MIN_YEAR)
     long = long[long["year"] >= LOOSE_MIN_YEAR].drop_duplicates(subset=["name", "id"])
     rows = [(key, int(i)) for name, i in zip(long["name"], long["id"]) for key in loose_keys(name)]
     if not rows:
+        _LOOSE_NAME_TO_ID_CACHE[cache_key] = {}
         return {}
     keyed = pd.DataFrame(rows, columns=["key", "id"]).drop_duplicates()
     unique = keyed[keyed.groupby("key")["id"].transform("nunique") == 1]
-    return dict(zip(unique["key"], unique["id"]))
+    res = dict(zip(unique["key"], unique["id"]))
+    _LOOSE_NAME_TO_ID_CACHE[cache_key] = res
+    return dict(res)
 
 
 def _resolve_ids_and_format(

@@ -31,6 +31,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import _common
 import age_decay_projection as adp
 import bridge_tennismylife as bridge
 import derivative_markets_gh as dmg
@@ -782,61 +783,74 @@ def price_v7_matchup(
 def _load_player_bio_maps() -> tuple[dict[str, str], dict[str, tuple[float, pd.Timestamp]]]:
     """Extract latest known player hand ('R'/'L') and (age, ref_date) from frozen Sackmann (<=2025) + live TML (2026+)."""
     hand_map: dict[str, str] = {}
-    age_ref: dict[str, tuple[float, pd.Timestamp]] = {}
+    age_ref_ns: dict[str, tuple[float, int]] = {}  # uid -> (age, timestamp_ns)
+
+    def _update_bio_from_frame(
+        uids_arr: np.ndarray,
+        hand_col: pd.Series | None,
+        age_col: pd.Series | None,
+        dts_ns: np.ndarray,
+    ) -> None:
+        if hand_col is not None:
+            h_vals = hand_col.to_numpy(dtype=object)
+            mh = (h_vals == "R") | (h_vals == "L")
+            if mh.any():
+                hand_map.update(zip(uids_arr[mh].tolist(), h_vals[mh].tolist()))
+        if age_col is not None:
+            ages = pd.to_numeric(age_col, errors="coerce").to_numpy(dtype=np.float64)
+            ma = np.isfinite(ages) & (ages >= 13.0) & (ages <= 55.0) & (dts_ns != np.iinfo(np.int64).min)
+            if ma.any():
+                u_v = uids_arr[ma].tolist()
+                a_v = ages[ma].tolist()
+                d_v = dts_ns[ma].tolist()
+                for u, ag, dt_i in zip(u_v, a_v, d_v):
+                    prev = age_ref_ns.get(u)
+                    if prev is None or dt_i >= prev[1]:
+                        age_ref_ns[u] = (ag, dt_i)
 
     raw_dir = DD / "raw" / "github"
     if raw_dir.exists():
+        use_gh = {"tourney_date", "winner_id", "loser_id", "winner_hand", "loser_hand", "winner_age", "loser_age"}
         for tour in ("atp", "wta"):
             t_dir = raw_dir / tour
             search_dir = t_dir if t_dir.exists() else raw_dir
             files = sorted(search_dir.glob(f"{tour}_matches_*202*.csv")) + sorted(search_dir.glob(f"{tour}_matches_202*.csv"))
             files = list(dict.fromkeys(files))
+            prefix = f"{tour}:"
             for fp in files:
                 stem_yr = fp.stem.rsplit("_", 1)[-1]
                 if stem_yr.isdigit() and int(stem_yr) >= bridge.FIRST_TML_SEASON:
                     continue  # Sackmann is strictly frozen historical archive (<= 2025)
                 try:
-                    d = pd.read_csv(
-                        fp,
-                        usecols=lambda c: c in {"tourney_date", "winner_id", "loser_id", "winner_hand", "loser_hand", "winner_age", "loser_age"},
-                        low_memory=False,
-                    )
+                    d = pd.read_csv(fp, usecols=lambda c: c in use_gh, low_memory=False)
                 except Exception:
                     continue
                 if d.empty or "tourney_date" not in d.columns:
                     continue
                 dts = pd.to_datetime(d["tourney_date"].astype(str).str.slice(0, 8), format="%Y%m%d", errors="coerce")
+                dts_ns = dts.astype("datetime64[ns]").to_numpy(dtype=np.int64)
                 for role in ("winner", "loser"):
                     idc = f"{role}_id"
                     if idc not in d.columns:
                         continue
-                    uids = tour + ":" + d[idc].astype(str).str.replace(r"\.0$", "", regex=True)
-                    hc = f"{role}_hand"
-                    if hc in d.columns:
-                        for u, h in zip(uids, d[hc]):
-                            if isinstance(h, str) and h in ("R", "L"):
-                                hand_map[u] = h
-                    ac = f"{role}_age"
-                    if ac in d.columns:
-                        ages = pd.to_numeric(d[ac], errors="coerce")
-                        for u, ag, dt in zip(uids, ages, dts):
-                            if pd.notna(ag) and pd.notna(dt) and 13.0 <= float(ag) <= 55.0:
-                                prev = age_ref.get(u)
-                                if prev is None or dt >= prev[1]:
-                                    age_ref[u] = (float(ag), dt)
+                    uids_arr = (prefix + d[idc].astype(str).str.removesuffix(".0")).to_numpy(dtype=object)
+                    _update_bio_from_frame(
+                        uids_arr,
+                        d[f"{role}_hand"] if f"{role}_hand" in d.columns else None,
+                        d[f"{role}_age"] if f"{role}_age" in d.columns else None,
+                        dts_ns,
+                    )
 
     # Layer live 2026+ TennisMyLife CSVs (ATP Main/Challenger/Quali + WTA Main) for fresh hands & ages
     tml_dir = DD / "raw" / "tml"
     if tml_dir.exists():
+        use_tml = {"tourney_date", "winner_name", "loser_name", "winner_hand", "loser_hand", "winner_age", "loser_age"}
         id_maps: dict[str, tuple[dict[str, int], dict[str, int]]] = {}
+        name_uid_cache: dict[tuple[str, Any], str] = {}
         for fp in sorted(tml_dir.glob("tml_*.csv")):
             tour = "wta" if fp.name.startswith("tml_wta") else "atp"
             try:
-                d = pd.read_csv(
-                    fp,
-                    usecols=lambda c: c in {"tourney_date", "winner_name", "loser_name", "winner_hand", "loser_hand", "winner_age", "loser_age"},
-                    low_memory=False,
-                )
+                d = pd.read_csv(fp, usecols=lambda c: c in use_tml, low_memory=False)
             except Exception:
                 continue
             if d.empty or "tourney_date" not in d.columns:
@@ -845,33 +859,35 @@ def _load_player_bio_maps() -> tuple[dict[str, str], dict[str, tuple[float, pd.T
                 id_maps[tour] = (bridge.build_name_to_id(tour), bridge.build_loose_name_to_id(tour))
             n2i, loose = id_maps[tour]
             dts = pd.to_datetime(d["tourney_date"].astype(str).str.slice(0, 8), format="%Y%m%d", errors="coerce")
+            dts_ns = dts.astype("datetime64[ns]").to_numpy(dtype=np.int64)
             for role in ("winner", "loser"):
                 nc = f"{role}_name"
                 if nc not in d.columns:
                     continue
                 resolved_uids = []
                 for nm in d[nc]:
-                    key = bridge.norm(nm)
-                    pid = n2i.get(key)
-                    if pid is None:
-                        pid = next((loose[k] for k in bridge.loose_keys(nm) if k in loose), None)
-                    if pid is None:
-                        pid = bridge.synthetic_id(key)
-                    resolved_uids.append(f"{tour}:{pid}")
-                hc = f"{role}_hand"
-                if hc in d.columns:
-                    for u, h in zip(resolved_uids, d[hc]):
-                        if isinstance(h, str) and h in ("R", "L"):
-                            hand_map[u] = h
-                ac = f"{role}_age"
-                if ac in d.columns:
-                    ages = pd.to_numeric(d[ac], errors="coerce")
-                    for u, ag, dt in zip(resolved_uids, ages, dts):
-                        if pd.notna(ag) and pd.notna(dt) and 13.0 <= float(ag) <= 55.0:
-                            prev = age_ref.get(u)
-                            if prev is None or dt >= prev[1]:
-                                age_ref[u] = (float(ag), dt)
+                    ck = (tour, nm)
+                    uid = name_uid_cache.get(ck)
+                    if uid is None:
+                        key = bridge.norm(nm)
+                        pid = n2i.get(key)
+                        if pid is None:
+                            pid = next((loose[k] for k in bridge.loose_keys(nm) if k in loose), None)
+                        if pid is None:
+                            pid = bridge.synthetic_id(key)
+                        uid = f"{tour}:{pid}"
+                        name_uid_cache[ck] = uid
+                    resolved_uids.append(uid)
+                _update_bio_from_frame(
+                    np.asarray(resolved_uids, dtype=object),
+                    d[f"{role}_hand"] if f"{role}_hand" in d.columns else None,
+                    d[f"{role}_age"] if f"{role}_age" in d.columns else None,
+                    dts_ns,
+                )
 
+    age_ref: dict[str, tuple[float, pd.Timestamp]] = {
+        u: (ag, pd.Timestamp(dt_i)) for u, (ag, dt_i) in age_ref_ns.items()
+    }
     return hand_map, age_ref
 
 
@@ -939,17 +955,21 @@ def _load_rich_player_states(
     # 1. Elo overall + surface + n_prior + last_match_date + recent_load_tau21
     elo_p = SCRATCH_DIR / "elo_raw_ratings_full.parquet"
     if elo_p.exists():
-        ed = pd.read_parquet(
+        cut_elo = pd.Timestamp("2022-01-01")
+        ed = _common.read_parquet_pushdown(
             elo_p,
             columns=["date", "tour", "surface", "winner_uid", "loser_uid", "ro_winner", "ro_loser", "rs_winner", "rs_loser", "n_all_winner", "n_all_loser"],
+            filters=[("date", ">=", cut_elo)],
         )
         ed["date"] = pd.to_datetime(ed["date"], errors="coerce")
-        ed = ed[ed["date"] >= pd.Timestamp("2022-01-01")].sort_values("date")
+        ed = ed[ed["date"] >= cut_elo].sort_values("date")
+        ed["_tour_l"] = ed["tour"].astype(str).str.lower()
+        ed["_surf_l"] = ed["surface"].astype(str).str.lower()
         for role, u_c, ro_c, rs_c, n_c in (
             ("w", "winner_uid", "ro_winner", "rs_winner", "n_all_winner"),
             ("l", "loser_uid", "ro_loser", "rs_loser", "n_all_loser"),
         ):
-            sub = ed[[ "date", "tour", "surface", u_c, ro_c, rs_c, n_c ]].rename(
+            sub = ed[["date", "_tour_l", "_surf_l", u_c, ro_c, rs_c, n_c]].rename(
                 columns={u_c: "uid", ro_c: "ro", rs_c: "rs", n_c: "n_all"}
             )
             # Latest overall Elo + n_prior + last_match_date
@@ -964,39 +984,46 @@ def _load_rich_player_states(
                     s["n_prior"] = int(na) + 1
             # Latest per-surface Elo
             for surf_l in ("hard", "clay", "grass"):
-                ssub = sub[sub["surface"].astype(str).str.lower() == surf_l].drop_duplicates("uid", keep="last")
+                ssub = sub[sub["_surf_l"] == surf_l].drop_duplicates("uid", keep="last")
                 for uid, dt, rs in zip(ssub["uid"], ssub["date"], ssub["rs"]):
                     s = _st(uid)
                     pk = f"_dt_{surf_l}"
                     if s.get(pk) is None or dt >= s[pk]:
                         s[pk] = dt
                         s[f"elo_{surf_l}"] = round(float(rs), 2)
-            # Decayed recent load (tau=21d) & surf30 (35d) at tour as_of_ts
+            # Decayed recent load (tau=21d) & surf30 (35d) at tour as_of_ts (vectorized groupby)
             for tour_k, asof_ts in as_of_by_tour.items():
-                tsub = sub[(sub["tour"].astype(str).str.lower() == tour_k) & (sub["date"] >= asof_ts - pd.Timedelta(days=120))]
+                tsub = sub[(sub["_tour_l"] == tour_k) & (sub["date"] >= asof_ts - pd.Timedelta(days=120))]
                 if tsub.empty:
                     continue
-                days_ago = np.maximum(0.0, (asof_ts - tsub["date"]).dt.days.values.astype(float))
+                days_ago = np.maximum(0.0, (asof_ts - tsub["date"]).dt.days.to_numpy(dtype=np.float64))
                 loads = np.exp(-days_ago / 21.0)
-                for uid, ld in zip(tsub["uid"], loads):
+                load_sum = pd.Series(loads, index=tsub["uid"]).groupby(level=0).sum()
+                for uid, ld in load_sum.items():
                     s = _st(uid)
                     s["recent_load_tau21"] = s.get("recent_load_tau21", 0.0) + float(ld)
-                s35 = tsub[days_ago <= 35.0]
-                for uid, sf in zip(s35["uid"], s35["surface"].astype(str).str.lower()):
-                    if sf in ("hard", "clay", "grass"):
+                s35 = tsub.loc[days_ago <= 35.0, ["uid", "_surf_l"]]
+                s35 = s35[s35["_surf_l"].isin(("hard", "clay", "grass"))]
+                if not s35.empty:
+                    for (uid, sf), cnt in s35.groupby(["uid", "_surf_l"]).size().items():
                         s = _st(uid)
-                        s[f"surf30_{sf}"] = s.get(f"surf30_{sf}", 0) + 1
+                        s[f"surf30_{sf}"] = s.get(f"surf30_{sf}", 0) + int(cnt)
 
     # 2. Set & Game Elo
+    cut_sg = pd.Timestamp("2023-01-01")
     for fn, col_w, col_l, out_k in (
         ("set_elo_raw_ratings_full.parquet", "set_elo_winner", "set_elo_loser", "set_elo"),
         ("game_elo_raw_ratings_full.parquet", "game_elo_winner", "game_elo_loser", "game_elo"),
     ):
         p = SCRATCH_DIR / fn
         if p.exists():
-            d = pd.read_parquet(p, columns=["date", "winner_uid", "loser_uid", col_w, col_l])
+            d = _common.read_parquet_pushdown(
+                p,
+                columns=["date", "winner_uid", "loser_uid", col_w, col_l],
+                filters=[("date", ">=", cut_sg)],
+            )
             d["date"] = pd.to_datetime(d["date"], errors="coerce")
-            d = d[d["date"] >= pd.Timestamp("2023-01-01")].sort_values("date")
+            d = d[d["date"] >= cut_sg].sort_values("date")
             both = pd.concat([
                 d[["date", "winner_uid", col_w]].rename(columns={"winner_uid": "uid", col_w: "val"}),
                 d[["date", "loser_uid", col_l]].rename(columns={"loser_uid": "uid", col_l: "val"}),
@@ -1010,12 +1037,14 @@ def _load_rich_player_states(
     # 3. Creative state (rank_points, min_3d, min_14d, serve/return rolling form)
     cp = SCRATCH_DIR / "creative_tennis_features_2010_2026.parquet"
     if cp.exists():
-        cd = pd.read_parquet(
+        cut_cp = pd.Timestamp("2024-01-01")
+        cd = _common.read_parquet_pushdown(
             cp,
             columns=["date", "winner_uid", "loser_uid", "winner_rank_points", "loser_rank_points", "min_3d_w", "min_3d_l", "min_14d_w", "min_14d_l", "s1_w", "s1_l", "s2_w", "s2_l"],
+            filters=[("date", ">=", cut_cp)],
         )
         cd["date"] = pd.to_datetime(cd["date"], errors="coerce")
-        cd = cd[cd["date"] >= pd.Timestamp("2024-01-01")].sort_values("date")
+        cd = cd[cd["date"] >= cut_cp].sort_values("date")
         both = pd.concat([
             cd[["date", "winner_uid", "winner_rank_points", "min_3d_w", "min_14d_w", "s1_w", "s2_w"]].rename(
                 columns={"winner_uid": "uid", "winner_rank_points": "rp", "min_3d_w": "m3", "min_14d_w": "m14", "s1_w": "s1", "s2_w": "s2"}
@@ -1201,86 +1230,178 @@ def _compute_online_kalman_states(
         sub["_ro"] = 35
     sub = sub.sort_values(["date", "_ro"], kind="mergesort")
 
-    dts = (sub["date"] - pd.Timestamp("1970-01-01")).dt.days.values.astype(np.int32)
-    wu = sub["winner_uid"].values
-    lu = sub["loser_uid"].values
-    surfs = sub["surface"].fillna("Hard").astype(str).str.lower().map(
-        lambda s: "clay" if "clay" in s else ("grass" if "grass" in s else "hard")
-    ).values
-    lf = sub["level_file"].fillna("lower").astype(str).str.lower().values if "level_file" in sub.columns else np.full(len(sub), "lower")
+    dts = (sub["date"] - pd.Timestamp("1970-01-01")).dt.days.to_numpy(dtype=np.int32).tolist()
+    wu_raw = sub["winner_uid"].to_numpy()
+    lu_raw = sub["loser_uid"].to_numpy()
+    # Map surfaces to compact ints: 0=hard, 1=clay, 2=grass
+    s_raw = sub["surface"].fillna("Hard").astype(str).str.lower()
+    surf_i = np.where(s_raw.str.contains("clay", regex=False), 1, np.where(s_raw.str.contains("grass", regex=False), 2, 0)).tolist()
+    if "level_file" in sub.columns:
+        lf_s = sub["level_file"].fillna("lower").astype(str).str.lower()
+        prior_arr = np.where(
+            lf_s == "tour",
+            KALMAN_PRIOR_BY_TIER["tour"],
+            np.where(lf_s.isin(("lower", "qual_chall")), KALMAN_PRIOR_BY_TIER["lower"], KALMAN_PRIOR_BY_TIER["futures"]),
+        ).tolist()
+    else:
+        prior_arr = [KALMAN_PRIOR_BY_TIER["lower"]] * len(sub)
 
-    kal_mu: dict[str, float] = {}
-    kal_p: dict[str, float] = {}
-    kal_d: dict[str, int] = {}
-    kal_age: dict[str, float] = {}
-    kal_smu: dict[tuple[str, str], float] = {}
+    # Dense integer player indexing (0..P-1) avoids per-match string dict hashing & tuple allocations
+    all_uids = pd.Index(pd.concat([sub["winner_uid"], sub["loser_uid"]], ignore_index=True).unique())
+    n_p = len(all_uids)
+    uid_to_idx = {u: idx for idx, u in enumerate(all_uids.tolist())}
+    w_idx = [uid_to_idx[u] for u in wu_raw.tolist()]
+    l_idx = [uid_to_idx[u] for u in lu_raw.tolist()]
+
     dob_map = dob_days or {}
+    has_dob = [False] * n_p
+    dob_arr = [0] * n_p
+    for idx, u in enumerate(all_uids.tolist()):
+        dv = dob_map.get(u)
+        if dv is not None:
+            has_dob[idx] = True
+            dob_arr[idx] = int(dv)
+
+    seen = [False] * n_p
+    kal_mu = [0.0] * n_p
+    kal_p = [0.0] * n_p
+    kal_d = [0] * n_p
+    kal_age = [-1.0] * n_p
+    kal_smu = [0.0] * (n_p * 3)
+
     inv_year = 1.0 / adp.DAYS_PER_YEAR
+    q_day = KALMAN_Q_DAY
+    q_match = KALMAN_Q_MATCH
+    p0_val = KALMAN_P0
+    grace_d = float(KALMAN_OU_GRACE_DAYS)
+    inv_tau_days = 1.0 / (float(KALMAN_OU_TAU_YR) * adp.DAYS_PER_YEAR)
+    mu0_val = float(KALMAN_OU_MU0)
+    mu_floor = float(adp.KALMAN_MU_FLOOR)
+    alpha_age_elo_logit = float(adp.M6_PARAMS["alpha_age"]) * float(adp.ELO_TO_LOGIT)
+    layoff_gate_d = float(adp.LAYOFF_AGE_GATE_DAYS)
+    curve = adp.AGE_CURVES[adp._norm_tour(t_key)]
+    curve_eval = curve.eval
+    pi_over_8 = math.pi / 8.0
+    exp_fn = math.exp
+    sqrt_fn = math.sqrt
 
-    for i in range(len(sub)):
-        w, l, s, d = wu[i], lu[i], surfs[i], int(dts[i])
-        tier = "tour" if lf[i] == "tour" else ("lower" if lf[i] in ("lower", "qual_chall") else "futures")
-        prior = KALMAN_PRIOR_BY_TIER[tier]
-        dw = dob_map.get(w)
-        dl = dob_map.get(l)
-        aw = (d - dw) * inv_year if dw is not None else None
-        al = (d - dl) * inv_year if dl is not None else None
+    for i in range(len(dts)):
+        wi = w_idx[i]
+        li = l_idx[i]
+        si = surf_i[i]
+        d = dts[i]
+        prior = prior_arr[i]
 
-        if w in kal_mu:
-            gw = max(0, d - kal_d[w])
-            mw, dec_w = _kalman_ou_decay(kal_mu[w], gw, tour=t_key, age_last=kal_age.get(w), age_now=aw)
-            pw = min(1.20, kal_p[w] + KALMAN_Q_DAY * gw) + KALMAN_Q_MATCH
+        aw = (d - dob_arr[wi]) * inv_year if has_dob[wi] else -1.0
+        al = (d - dob_arr[li]) * inv_year if has_dob[li] else -1.0
+
+        if seen[wi]:
+            gw = d - kal_d[wi]
+            if gw < 0:
+                gw = 0
+            mw = kal_mu[wi]
+            eff_w = gw - grace_d
+            if eff_w > 0.0:
+                dec_w = exp_fn(-eff_w * inv_tau_days)
+                mw = mu0_val + (mw - mu0_val) * dec_w
+            else:
+                dec_w = 1.0
+            a_prev_w = kal_age[wi]
+            if 12.0 <= aw <= 90.0 and 12.0 <= a_prev_w <= 90.0 and aw > a_prev_w:
+                d_mu = curve_eval(aw) - curve_eval(a_prev_w)
+                if d_mu <= 0.0 or gw > layoff_gate_d:
+                    mw = mw + d_mu * alpha_age_elo_logit
+            if mw < mu_floor:
+                mw = mu_floor
+            pw_base = kal_p[wi] + q_day * gw
+            pw = (1.20 if pw_base > 1.20 else pw_base) + q_match
         else:
             mw = prior
             dec_w = 1.0
-            pw = KALMAN_P0
-        if l in kal_mu:
-            gl = max(0, d - kal_d[l])
-            ml, dec_l = _kalman_ou_decay(kal_mu[l], gl, tour=t_key, age_last=kal_age.get(l), age_now=al)
-            pl = min(1.20, kal_p[l] + KALMAN_Q_DAY * gl) + KALMAN_Q_MATCH
+            pw = p0_val
+
+        if seen[li]:
+            gl = d - kal_d[li]
+            if gl < 0:
+                gl = 0
+            ml = kal_mu[li]
+            eff_l = gl - grace_d
+            if eff_l > 0.0:
+                dec_l = exp_fn(-eff_l * inv_tau_days)
+                ml = mu0_val + (ml - mu0_val) * dec_l
+            else:
+                dec_l = 1.0
+            a_prev_l = kal_age[li]
+            if 12.0 <= al <= 90.0 and 12.0 <= a_prev_l <= 90.0 and al > a_prev_l:
+                d_mu = curve_eval(al) - curve_eval(a_prev_l)
+                if d_mu <= 0.0 or gl > layoff_gate_d:
+                    ml = ml + d_mu * alpha_age_elo_logit
+            if ml < mu_floor:
+                ml = mu_floor
+            pl_base = kal_p[li] + q_day * gl
+            pl = (1.20 if pl_base > 1.20 else pl_base) + q_match
         else:
             ml = prior
             dec_l = 1.0
-            pl = KALMAN_P0
+            pl = p0_val
 
-        sw = kal_smu.get((w, s), 0.0) * dec_w
-        sl = kal_smu.get((l, s), 0.0) * dec_l
+        ws = wi * 3 + si
+        ls = li * 3 + si
+        sw = kal_smu[ws] * dec_w
+        sl = kal_smu[ls] * dec_l
         eta = (mw - ml) + 0.35 * (sw - sl)
         v_tot = pw + pl
-        atten = 1.0 / math.sqrt(1.0 + (math.pi / 8.0) * v_tot)
-        pk = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, eta * atten))))
+        atten = 1.0 / sqrt_fn(1.0 + pi_over_8 * v_tot)
+        z = eta * atten
+        if z > 20.0:
+            z = 20.0
+        elif z < -20.0:
+            z = -20.0
+        pk = 1.0 / (1.0 + exp_fn(-z))
 
-        info = max(0.05, pk * (1.0 - pk))
+        info = pk * (1.0 - pk)
+        if info < 0.05:
+            info = 0.05
         denom = 1.0 + v_tot * info
         err = 1.0 - pk
-        kal_mu[w] = mw + (pw / denom) * err
-        kal_mu[l] = ml - (pl / denom) * err
-        kal_p[w] = max(0.015, pw * (1.0 - (pw * info) / denom))
-        kal_p[l] = max(0.015, pl * (1.0 - (pl * info) / denom))
-        kal_d[w] = d
-        kal_d[l] = d
-        if aw is not None:
-            kal_age[w] = aw
-        if al is not None:
-            kal_age[l] = al
-        kal_smu[(w, s)] = 0.96 * sw + 0.12 * err
-        kal_smu[(l, s)] = 0.96 * sl - 0.12 * err
+        kal_mu[wi] = mw + (pw / denom) * err
+        kal_mu[li] = ml - (pl / denom) * err
+        npw = pw * (1.0 - (pw * info) / denom)
+        npl = pl * (1.0 - (pl * info) / denom)
+        kal_p[wi] = 0.015 if npw < 0.015 else npw
+        kal_p[li] = 0.015 if npl < 0.015 else npl
+        kal_d[wi] = d
+        kal_d[li] = d
+        seen[wi] = True
+        seen[li] = True
+        if has_dob[wi]:
+            kal_age[wi] = aw
+        if has_dob[li]:
+            kal_age[li] = al
+        kal_smu[ws] = 0.96 * sw + 0.12 * err
+        kal_smu[ls] = 0.96 * sl - 0.12 * err
 
     out: dict[str, dict[str, float]] = {}
-    for uid, mu in kal_mu.items():
-        gap_asof = max(0, int(as_of_days) - kal_d[uid])
-        du = dob_map.get(uid)
-        age_asof = (int(as_of_days) - du) * inv_year if du is not None else None
+    asof_i = int(as_of_days)
+    uid_list = all_uids.tolist()
+    for idx in range(n_p):
+        if not seen[idx]:
+            continue
+        uid = uid_list[idx]
+        gap_asof = max(0, asof_i - kal_d[idx])
+        age_asof = (asof_i - dob_arr[idx]) * inv_year if has_dob[idx] else None
+        age_last_v = kal_age[idx] if kal_age[idx] >= 0.0 else None
         mu_asof, dec_asof = _kalman_ou_decay(
-            mu, gap_asof, tour=t_key, age_last=kal_age.get(uid), age_now=age_asof
+            kal_mu[idx], gap_asof, tour=t_key, age_last=age_last_v, age_now=age_asof
         )
-        p_asof = min(1.20, kal_p[uid] + KALMAN_Q_DAY * gap_asof)
+        p_asof = min(1.20, kal_p[idx] + q_day * gap_asof)
+        base3 = idx * 3
         out[uid] = {
             "kal_mu": round(float(mu_asof), 4),
             "kal_var": round(float(p_asof), 5),
-            "kal_surf_hard": round(float(kal_smu.get((uid, "hard"), 0.0) * dec_asof), 4),
-            "kal_surf_clay": round(float(kal_smu.get((uid, "clay"), 0.0) * dec_asof), 4),
-            "kal_surf_grass": round(float(kal_smu.get((uid, "grass"), 0.0) * dec_asof), 4),
+            "kal_surf_hard": round(float(kal_smu[base3] * dec_asof), 4),
+            "kal_surf_clay": round(float(kal_smu[base3 + 1] * dec_asof), 4),
+            "kal_surf_grass": round(float(kal_smu[base3 + 2] * dec_asof), 4),
         }
     return out
 
@@ -1332,44 +1453,53 @@ def _compute_causal_fatigue_states(
         if sub.empty:
             continue
         sub = sub.sort_values(["_dt", "_ro"], kind="mergesort")
-        asof_days = int((asof_ts - pd.Timestamp("1970-01-01")).days)
-        dts = (sub["_dt"] - pd.Timestamp("1970-01-01")).dt.days.values.astype(np.int32)
-        wu = sub["winner_uid"].values
-        lu = sub["loser_uid"].values
-        scores = sub["score"].fillna("").astype(str).str.upper().values if "score" in sub.columns else np.full(len(sub), "")
+        n_sub = len(sub)
+        t0_ep = pd.Timestamp("1970-01-01")
+        asof_days = int((asof_ts - t0_ep).days)
+        dts = (sub["_dt"] - t0_ep).dt.days.to_numpy(dtype=np.int32)
+        wu = sub["winner_uid"].to_numpy()
+        lu = sub["loser_uid"].to_numpy()
+        scores = sub["score"].fillna("").astype(str).str.upper().to_numpy() if "score" in sub.columns else np.full(n_sub, "", dtype=object)
+        bos = pd.to_numeric(sub["best_of"], errors="coerce").fillna(3).to_numpy(dtype=np.int32) if "best_of" in sub.columns else np.full(n_sub, 3, dtype=np.int32)
 
-        last_d: dict[str, int] = {}
-        prev_ret: dict[str, int] = {}
-        prev_3s: dict[str, int] = {}
+        # 1. matches_7d: only scan the tiny 0..7d slice instead of all 600 days
         m7_cnt: dict[str, int] = {}
-        bos = pd.to_numeric(sub["best_of"], errors="coerce").fillna(3).astype(int).values if "best_of" in sub.columns else np.full(len(sub), 3, dtype=int)
+        gap_arr = asof_days - dts
+        m7_mask = (gap_arr >= 0) & (gap_arr <= 7)
+        if m7_mask.any():
+            for w, l, s_up in zip(wu[m7_mask].tolist(), lu[m7_mask].tolist(), scores[m7_mask].tolist()):
+                if not (("W/O" in s_up) or ("DEF" in s_up) or ("UNP" in s_up) or ("WALKOVER" in s_up)):
+                    m7_cnt[w] = m7_cnt.get(w, 0) + 1
+                    m7_cnt[l] = m7_cnt.get(l, 0) + 1
 
-        for i in range(len(sub)):
-            d = int(dts[i])
-            w, l = wu[i], lu[i]
-            s_up = scores[i]
+        # 2. last_d, prev_retired, prev_match_3set depend ONLY on each player's final match row
+        # Encode exact loop precedence: row i loser (2*i+1) > row i winner (2*i) > earlier rows
+        row_ord = np.arange(n_sub, dtype=np.int64)
+        last_df = pd.DataFrame({
+            "uid": np.concatenate([wu, lu]),
+            "ord": np.concatenate([row_ord * 2, row_ord * 2 + 1]),
+            "idx": np.concatenate([row_ord, row_ord]),
+            "is_loser": np.concatenate([np.zeros(n_sub, dtype=np.int8), np.ones(n_sub, dtype=np.int8)]),
+        })
+        last_df = last_df.sort_values("ord", kind="mergesort").drop_duplicates("uid", keep="last")
+
+        for uid, idx_i, is_l in zip(
+            last_df["uid"].tolist(),
+            last_df["idx"].tolist(),
+            last_df["is_loser"].tolist(),
+        ):
+            ld = int(dts[idx_i])
+            s_up = scores[idx_i]
             is_wo = ("W/O" in s_up) or ("DEF" in s_up) or ("UNP" in s_up) or ("WALKOVER" in s_up)
             is_ret = ("RET" in s_up) or ("ABD" in s_up)
             n_sets = sum(1 for tok in s_up.split() if "-" in tok and tok[0].isdigit())
-            is_dec = (not is_wo) and (not is_ret) and ((bos[i] == 5 and n_sets >= 5) or (bos[i] != 5 and n_sets >= 3))
-            gap = asof_days - d
-            if not is_wo and 0 <= gap <= 7:
-                m7_cnt[w] = m7_cnt.get(w, 0) + 1
-                m7_cnt[l] = m7_cnt.get(l, 0) + 1
-            last_d[w] = d
-            last_d[l] = d
-            prev_ret[w] = 0
-            prev_ret[l] = 1 if (is_ret or is_wo) else 0
-            prev_3s[w] = 1 if is_dec else 0
-            prev_3s[l] = 1 if is_dec else 0
-
-        for uid, ld in last_d.items():
-            last_dt_str = (pd.Timestamp("1970-01-01") + pd.Timedelta(days=int(ld))).strftime("%Y-%m-%d")
+            is_dec = (not is_wo) and (not is_ret) and ((bos[idx_i] == 5 and n_sets >= 5) or (bos[idx_i] != 5 and n_sets >= 3))
+            last_dt_str = (t0_ep + pd.Timedelta(days=ld)).strftime("%Y-%m-%d")
             states[uid] = {
                 "days_since_last": round(min(365.0, float(max(0, asof_days - ld))), 1),
                 "matches_7d": int(m7_cnt.get(uid, 0)),
-                "prev_retired": int(prev_ret.get(uid, 0)),
-                "prev_match_3set": int(prev_3s.get(uid, 0)),
+                "prev_retired": 1 if (is_l and (is_ret or is_wo)) else 0,
+                "prev_match_3set": 1 if is_dec else 0,
                 "last_match_date": last_dt_str,
             }
     return states
@@ -1820,12 +1950,11 @@ def main() -> None:
         print(f"  [{tour.upper()}] {len(sub):,} active players (as of {sub['ratings_as_of'].iloc[0]}, Elo cov={100*elo_cov:.1f}%, mu_bar_bad=0, dt0_err={max_dt0_err:.2e}, kal_nan=0, fat_nan=0, stale_fab=0). Top 5:")
         print(sub[["player_name", "ridge_bt_overall", "kal_mu", "kal_var", "elo_overall", "days_since_last", "matches_7d", "prev_retired"]].head(5).to_string(index=False))
 
-    BLOG_DIR.mkdir(parents=True, exist_ok=True)
-    v7_df.to_parquet(OUT_PATH, index=False, compression="snappy")
+    _common.write_snappy_parquet(v7_df, OUT_PATH, index=False)
     print(f"Wrote {OUT_PATH} ({len(v7_df):,} rows, {len(v7_df.columns)} cols) in {time.time() - t0:.1f}s")
     cpi_df = build_tourney_cpi_table()
     if not cpi_df.empty:
-        cpi_df.to_parquet(CPI_OUT_PATH, index=False, compression="snappy")
+        _common.write_snappy_parquet(cpi_df, CPI_OUT_PATH, index=False)
         print(f"Wrote {CPI_OUT_PATH} ({len(cpi_df):,} tour-tournaments)")
 
 
