@@ -51,7 +51,7 @@ def main() -> None:
                "ro_winner", "ro_loser", "rs_winner", "rs_loser",
                "n_all_winner", "n_all_loser", "n_surf_winner", "n_surf_loser",
                "p_winner_recomputed"]
-    fitted[out_cols].to_parquet(OUT_PATH)
+    fitted[out_cols].to_parquet(OUT_PATH, compression="snappy")
     log(f"wrote {OUT_PATH} ({len(fitted):,} rows)")
 
 

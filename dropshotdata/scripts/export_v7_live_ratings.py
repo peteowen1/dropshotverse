@@ -86,6 +86,7 @@ KALMAN_OU_TAU_YR = 2.0
 KALMAN_OU_MU0 = KALMAN_PRIOR_BY_TIER["lower"]
 ELO_LAYOFF_DECAY = 0.3
 ELO_DECAY_MODE = adp.DEFAULT_MODE
+ELO_ELOLAG_ALPHA = adp.M6_ELOLAG_ALPHA
 # OOS-verified WTA logit blend weights onto WTA 197k ITF Online Kalman (strictly Tune < 2025-07-01):
 #   - Main Tour (r1_l2_lean): alpha=0.08 (-0.00124 LL vs BF Open p=0.0448, -0.00095 vs BF Close)
 #   - WTA 125K / Qualifying (r1_l2_lean, tourney_level in C/Q): alpha=0.70 (Tune opt 0.709; Holdout -0.00125 LL)
@@ -248,17 +249,28 @@ def _score_r1_l2_lean(
     age2_now = (age2 + dt2 / adp.DAYS_PER_YEAR) if math.isfinite(age2) else None
     age_diff = (age1_now - age2_now) if (age1_now is not None and age2_now is not None) else float("nan")
 
-    def _proj_r(val: float, dt_d: float, a_last: float | None, a_now: float | None) -> float:
+    def _proj_r(val: float, dt_d: float, a_last: float | None, a_now: float | None, mu_bar: float | None = None) -> float:
+        if mu_bar is not None and math.isfinite(mu_bar):
+            return adp.project_elo_lag_as_of(
+                val, dt_d, tour=t_key, age_now=a_now, mu_bar_elo=mu_bar,
+                alpha_lag=ELO_ELOLAG_ALPHA, mode=ELO_DECAY_MODE,
+            )
         if dt_d <= 0.0:
             return val
         return adp.project_elo_as_of(
-            val, dt_d, tour=t_key, age_last=a_last, age_now=a_now, mode=ELO_DECAY_MODE, zero_drift=True
+            val, dt_d, tour=t_key, age_last=a_last, age_now=a_now,
+            alpha_age=ELO_ELOLAG_ALPHA, mode=ELO_DECAY_MODE, zero_drift=True,
         )
 
-    elo1 = _proj_r(_f(r1.get("elo_overall"), 1500.0), dt1, age1_last, age1_now)
-    elo2 = _proj_r(_f(r2.get("elo_overall"), 1500.0), dt2, age2_last, age2_now)
-    elos1 = _proj_r(_f(r1.get(f"elo_{s_key}"), _f(r1.get("elo_overall"), 1500.0)), dt1, age1_last, age1_now)
-    elos2 = _proj_r(_f(r2.get(f"elo_{s_key}"), _f(r2.get("elo_overall"), 1500.0)), dt2, age2_last, age2_now)
+    mb1_raw = _f(r1.get("mu_bar_elo"), float("nan"))
+    mb2_raw = _f(r2.get("mu_bar_elo"), float("nan"))
+    mb1 = mb1_raw if math.isfinite(mb1_raw) else None
+    mb2 = mb2_raw if math.isfinite(mb2_raw) else None
+
+    elo1 = _proj_r(_f(r1.get("elo_overall"), 1500.0), dt1, age1_last, age1_now, mb1)
+    elo2 = _proj_r(_f(r2.get("elo_overall"), 1500.0), dt2, age2_last, age2_now, mb2)
+    elos1 = _proj_r(_f(r1.get(f"elo_{s_key}"), _f(r1.get("elo_overall"), 1500.0)), dt1, age1_last, age1_now, mb1)
+    elos2 = _proj_r(_f(r2.get(f"elo_{s_key}"), _f(r2.get("elo_overall"), 1500.0)), dt2, age2_last, age2_now, mb2)
     set1 = _proj_r(_f(r1.get("set_elo"), 1500.0), dt1, age1_last, age1_now)
     set2 = _proj_r(_f(r2.get("set_elo"), 1500.0), dt2, age2_last, age2_now)
     gam1 = _proj_r(_f(r1.get("game_elo"), 1500.0), dt1, age1_last, age1_now)
@@ -945,6 +957,7 @@ def _load_rich_player_states(
                             tour=tour_k,
                             age_last=age_last,
                             age_now=age_now,
+                            alpha_age=ELO_ELOLAG_ALPHA,
                             mode=ELO_DECAY_MODE,
                             zero_drift=True,
                         ),
