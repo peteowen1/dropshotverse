@@ -3,72 +3,72 @@
  "doc_path": "docs/PIPELINE.md",
  "title": "dropshotverse ratings pipeline",
  "about": "What the daily tennis ratings refresh does on GitHub Actions, in order, and how long each part takes: from fetching the stored match archive and the latest tennismylife results to the new ratings.parquet landing on the data store the site reads. Only the ratings refresh is listed. The live tournament projection (live-projection.yml) is left out because its last successful run was on 16 Sep 2026, the end of the US Open window; archive-tennismylife.yml is left out because it only keeps a backup copy of the tennismylife files and nothing in the ratings build reads that copy (the build fetches tennismylife live); check-freshness.yml is a monitor.",
- "newest_run_utc": "2026-12-06T15:23:02Z",
- "newest_run_sydney": "7 Dec 2026, 2:23am",
+ "newest_run_utc": "2026-12-13T21:01:45Z",
+ "newest_run_sydney": "14 Dec 2026, 8:01am",
  "pipelines": [
   {
    "name": "Ratings refresh",
    "workflow": "ratings-refresh.yml",
    "about": "One job, once a day. It replays player Elo over the archived matches plus every tennismylife match since 25 May 2026, rebuilds ratings.parquet (and only that file: the locked pre-tournament predictions.parquet is not touched), checks it, and uploads it. Only scheduled runs from main are counted, and dry runs are not (they skip the upload).",
    "triggers": "GitHub's own schedule, 5pm Sydney time daily in summer (4pm in winter); GitHub's cron is best-effort, so recent runs have started anywhere from about 11pm to 4:30am Sydney (5 to 11 hours late). It can also be started by hand, with an optional dry-run box that builds and checks but does not upload.",
-   "median_s": 192.0,
-   "min_s": 133.0,
-   "max_s": 205.0,
+   "median_s": 225.0,
+   "min_s": 182.0,
+   "max_s": 298.0,
    "runs": [
     {
-     "id": 47666575932,
-     "url": "https://github.com/peteowen1/dropshotverse/actions/runs/47666575932",
+     "id": 49163328940,
+     "url": "https://github.com/peteowen1/dropshotverse/actions/runs/49163328940",
      "event": "schedule",
      "branch": "main",
      "title": "Ratings refresh",
-     "started_utc": "2026-12-06T15:23:02Z",
-     "started_sydney": "7 Dec 2026, 2:23am",
-     "wall_s": 133.0,
+     "started_utc": "2026-12-13T21:01:45Z",
+     "started_sydney": "14 Dec 2026, 8:01am",
+     "wall_s": 298.0,
      "queued_s": 2.0
     },
     {
-     "id": 47535531319,
-     "url": "https://github.com/peteowen1/dropshotverse/actions/runs/47535531319",
+     "id": 49030189919,
+     "url": "https://github.com/peteowen1/dropshotverse/actions/runs/49030189919",
      "event": "schedule",
      "branch": "main",
      "title": "Ratings refresh",
-     "started_utc": "2026-12-05T15:19:30Z",
-     "started_sydney": "6 Dec 2026, 2:19am",
-     "wall_s": 192.0,
+     "started_utc": "2026-12-12T21:45:19Z",
+     "started_sydney": "13 Dec 2026, 8:45am",
+     "wall_s": 273.0,
      "queued_s": 2.0
     },
     {
-     "id": 47354426534,
-     "url": "https://github.com/peteowen1/dropshotverse/actions/runs/47354426534",
+     "id": 48893919473,
+     "url": "https://github.com/peteowen1/dropshotverse/actions/runs/48893919473",
      "event": "schedule",
      "branch": "main",
      "title": "Ratings refresh",
-     "started_utc": "2026-12-04T14:29:11Z",
-     "started_sydney": "5 Dec 2026, 1:29am",
-     "wall_s": 154.0,
+     "started_utc": "2026-12-11T22:59:24Z",
+     "started_sydney": "12 Dec 2026, 9:59am",
+     "wall_s": 225.0,
+     "queued_s": 2.0
+    },
+    {
+     "id": 48659001622,
+     "url": "https://github.com/peteowen1/dropshotverse/actions/runs/48659001622",
+     "event": "schedule",
+     "branch": "main",
+     "title": "Ratings refresh",
+     "started_utc": "2026-12-10T22:07:48Z",
+     "started_sydney": "11 Dec 2026, 9:07am",
+     "wall_s": 182.0,
      "queued_s": 3.0
     },
     {
-     "id": 47050779617,
-     "url": "https://github.com/peteowen1/dropshotverse/actions/runs/47050779617",
+     "id": 48394633676,
+     "url": "https://github.com/peteowen1/dropshotverse/actions/runs/48394633676",
      "event": "schedule",
      "branch": "main",
      "title": "Ratings refresh",
-     "started_utc": "2026-12-03T06:32:14Z",
-     "started_sydney": "3 Dec 2026, 5:32pm",
-     "wall_s": 205.0,
+     "started_utc": "2026-12-09T20:10:56Z",
+     "started_sydney": "10 Dec 2026, 7:10am",
+     "wall_s": 220.0,
      "queued_s": 3.0
-    },
-    {
-     "id": 46788221653,
-     "url": "https://github.com/peteowen1/dropshotverse/actions/runs/46788221653",
-     "event": "schedule",
-     "branch": "main",
-     "title": "Ratings refresh",
-     "started_utc": "2026-12-02T01:33:57Z",
-     "started_sydney": "2 Dec 2026, 12:33pm",
-     "wall_s": 199.0,
-     "queued_s": 2.0
     }
    ],
    "jobs": [
@@ -76,11 +76,11 @@
      "name": "refresh",
      "about": "Rebuilds the ratings table from the stored archive and the latest tennismylife matches, checks it and publishes it",
      "legs": 1,
-     "median_s": 192.0,
-     "min_s": 133.0,
-     "max_s": 205.0,
-     "leg_median_s": 192.0,
-     "slowest_leg_median_s": 192.0,
+     "median_s": 225.0,
+     "min_s": 182.0,
+     "max_s": 298.0,
+     "leg_median_s": 225.0,
+     "slowest_leg_median_s": 225.0,
      "runs_seen": 5,
      "steps": [
       {
@@ -88,8 +88,8 @@
        "about": "GitHub starts the machine and downloads the actions this job uses",
        "source": "builtin",
        "median_s": 1.0,
-       "min_s": 1.0,
-       "max_s": 2.0,
+       "min_s": 0.0,
+       "max_s": 1.0,
        "n": 5,
        "of": 5
       },
@@ -97,9 +97,9 @@
        "name": "Run actions/checkout@v7",
        "about": "Downloads this repo's code onto the machine",
        "source": "builtin",
-       "median_s": 2.0,
+       "median_s": 1.0,
        "min_s": 1.0,
-       "max_s": 4.0,
+       "max_s": 2.0,
        "n": 5,
        "of": 5
       },
@@ -117,9 +117,9 @@
        "name": "Install dependencies",
        "about": "Installs the Python packages the build needs (pandas, numpy, xgboost, pyarrow)",
        "source": "config",
-       "median_s": 17.0,
+       "median_s": 19.0,
        "min_s": 16.0,
-       "max_s": 20.0,
+       "max_s": 21.0,
        "n": 5,
        "of": 5
       },
@@ -127,17 +127,27 @@
        "name": "Fetch archive and model inputs from Releases",
        "about": "Downloads the frozen Sackmann match archive (sackmann-archive release) and the shipped XGBoost model files (model-inputs-2026-09 release), unpacks them, and fails if fewer than 400 archive CSV files turned up",
        "source": "config",
-       "median_s": 7.0,
+       "median_s": 6.0,
        "min_s": 6.0,
-       "max_s": 11.0,
+       "max_s": 7.0,
        "n": 5,
+       "of": 5
+      },
+      {
+       "name": "Fetch live 2026+ TML (Main + Challenger + Quali) & WTA 125K/Quali feeds",
+       "about": null,
+       "source": "none",
+       "median_s": 72.0,
+       "min_s": 60.0,
+       "max_s": 75.0,
+       "n": 3,
        "of": 5
       },
       {
        "name": "Fetch the live draw field (optional)",
        "about": "Downloads live_predictions.parquet from the data store so players in the current tournament draw are rated even if the locked field lacks them; if it cannot be fetched it warns and rates the locked field only",
        "source": "config",
-       "median_s": 1.0,
+       "median_s": 0.0,
        "min_s": 0.0,
        "max_s": 1.0,
        "n": 5,
@@ -147,9 +157,9 @@
        "name": "Regenerate Elo with the current bridge (timed)",
        "about": "Runs regen_elo_raw_with_bridge.py: replays overall and per-surface Elo over the archive plus the tennismylife matches since 25 May 2026 (fetched live from stats.tennismylife.org)",
        "source": "config",
-       "median_s": 33.0,
-       "min_s": 21.0,
-       "max_s": 37.0,
+       "median_s": 29.0,
+       "min_s": 20.0,
+       "max_s": 34.0,
        "n": 5,
        "of": 5
       },
@@ -157,9 +167,9 @@
        "name": "Regenerate set and game Elo with the current bridge (timed)",
        "about": "Runs regen_set_game_elo_with_bridge.py to replay set-level and game-level Elo the same way, then elo_freshness.py, which fails the run if either lags the overall Elo by more than 14 days",
        "source": "config",
-       "median_s": 25.0,
-       "min_s": 16.0,
-       "max_s": 26.0,
+       "median_s": 22.0,
+       "min_s": 15.0,
+       "max_s": 25.0,
        "n": 5,
        "of": 5
       },
@@ -167,9 +177,19 @@
        "name": "Build ratings.parquet only (timed)",
        "about": "Runs build_blog_data.py --ratings-only: loads the cached XGBoost model, re-reads the archive plus tennismylife matches, builds each player's Elo and Bradley-Terry rating for the top 150 per tour plus the current draw, checks the anchors (fails and writes nothing if they do not pass), and writes ratings.parquet",
        "source": "config",
-       "median_s": 91.0,
-       "min_s": 52.0,
-       "max_s": 95.0,
+       "median_s": 80.0,
+       "min_s": 56.0,
+       "max_s": 93.0,
+       "n": 5,
+       "of": 5
+      },
+      {
+       "name": "Build v7 Two-Horizon Ridge BT ratings (v7_ratings.parquet)",
+       "about": null,
+       "source": "none",
+       "median_s": 21.0,
+       "min_s": 17.0,
+       "max_s": 33.0,
        "n": 5,
        "of": 5
       },
@@ -178,7 +198,7 @@
        "about": "Checks ratings.parquet exists and prints its size, as-of date and the top five of each tour by rating",
        "source": "config",
        "median_s": 1.0,
-       "min_s": 0.0,
+       "min_s": 1.0,
        "max_s": 1.0,
        "n": 5,
        "of": 5
@@ -197,9 +217,9 @@
        "name": "Upload ratings.parquet to R2",
        "about": "Installs wrangler and uploads ratings.parquet to the inthegame-data bucket on Cloudflare R2 (tennis/ratings.parquet), retrying up to 3 times (skipped on dry runs)",
        "source": "config",
-       "median_s": 7.0,
-       "min_s": 6.0,
-       "max_s": 7.0,
+       "median_s": 11.0,
+       "min_s": 10.0,
+       "max_s": 11.0,
        "n": 5,
        "of": 5
       },
@@ -219,7 +239,7 @@
        "source": "builtin",
        "median_s": 0.0,
        "min_s": 0.0,
-       "max_s": 0.0,
+       "max_s": 1.0,
        "n": 5,
        "of": 5
       },
@@ -258,32 +278,39 @@
       "the stages of build_blog_data.py": [
        {
         "name": "loading cached bagged XGBoost model (skip retrain)",
-        "median_s": 23.752867,
-        "min_s": 16.680242,
-        "max_s": 25.278692,
+        "median_s": 22.550165,
+        "min_s": 16.030355,
+        "max_s": 24.750476,
         "n": 5
        },
        {
         "name": "building ratings.parquet",
-        "median_s": 65.890826,
-        "min_s": 34.580882,
-        "max_s": 69.160085,
+        "median_s": 56.881413,
+        "min_s": 39.107016,
+        "max_s": 68.011387,
+        "n": 5
+       },
+       {
+        "name": "Building Dropshotverse v7.2 R1_L2_Offset_Lean Ratings (ATP + WTA)",
+        "median_s": 20.663099,
+        "min_s": 17.373697,
+        "max_s": 32.729184,
         "n": 5
        }
       ],
       "the Bradley-Terry round-robin, by tour": [
        {
         "name": "atp",
-        "median_s": 18.13722,
-        "min_s": 9.683209,
-        "max_s": 18.724003,
+        "median_s": 15.947111,
+        "min_s": 10.425245,
+        "max_s": 18.30609,
         "n": 5
        },
        {
         "name": "wta",
-        "median_s": 9.773875,
-        "min_s": 5.29714,
-        "max_s": 10.166768,
+        "median_s": 8.643052,
+        "min_s": 5.598619,
+        "max_s": 10.077912,
         "n": 5
        }
       ]
@@ -305,9 +332,9 @@
      "jobs": [
       "refresh"
      ],
-     "median_s": 192.0,
-     "min_s": 133.0,
-     "max_s": 205.0,
+     "median_s": 225.0,
+     "min_s": 182.0,
+     "max_s": 298.0,
      "slowest": "refresh",
      "parallel": false
     }
@@ -320,34 +347,37 @@
      "job": "refresh",
      "step": "Build ratings.parquet only (timed)",
      "about": "Runs build_blog_data.py --ratings-only: loads the cached XGBoost model, re-reads the archive plus tennismylife matches, builds each player's Elo and Bradley-Terry rating for the top 150 per tour plus the current draw, checks the anchors (fails and writes nothing if they do not pass), and writes ratings.parquet",
-     "median_s": 91.0
+     "median_s": 80.0
+    },
+    {
+     "job": "refresh",
+     "step": "Fetch live 2026+ TML (Main + Challenger + Quali) & WTA 125K/Quali feeds",
+     "about": null,
+     "median_s": 72.0
     },
     {
      "job": "refresh",
      "step": "Regenerate Elo with the current bridge (timed)",
      "about": "Runs regen_elo_raw_with_bridge.py: replays overall and per-surface Elo over the archive plus the tennismylife matches since 25 May 2026 (fetched live from stats.tennismylife.org)",
-     "median_s": 33.0
+     "median_s": 29.0
     },
     {
      "job": "refresh",
      "step": "Regenerate set and game Elo with the current bridge (timed)",
      "about": "Runs regen_set_game_elo_with_bridge.py to replay set-level and game-level Elo the same way, then elo_freshness.py, which fails the run if either lags the overall Elo by more than 14 days",
-     "median_s": 25.0
+     "median_s": 22.0
     },
     {
      "job": "refresh",
-     "step": "Install dependencies",
-     "about": "Installs the Python packages the build needs (pandas, numpy, xgboost, pyarrow)",
-     "median_s": 17.0
-    },
-    {
-     "job": "refresh",
-     "step": "Fetch archive and model inputs from Releases",
-     "about": "Downloads the frozen Sackmann match archive (sackmann-archive release) and the shipped XGBoost model files (model-inputs-2026-09 release), unpacks them, and fails if fewer than 400 archive CSV files turned up",
-     "median_s": 7.0
+     "step": "Build v7 Two-Horizon Ridge BT ratings (v7_ratings.parquet)",
+     "about": null,
+     "median_s": 21.0
     }
    ]
   }
  ],
- "warnings": []
+ "warnings": [
+  "[Ratings refresh] job 'refresh': step 'Fetch live 2026+ TML (Main + Challenger + Quali) & WTA 125K/Quali feeds' has no description",
+  "[Ratings refresh] job 'refresh': step 'Build v7 Two-Horizon Ridge BT ratings (v7_ratings.parquet)' has no description"
+ ]
 }
