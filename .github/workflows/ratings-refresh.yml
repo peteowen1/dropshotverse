@@ -138,11 +138,18 @@ jobs:
               "elo_state_overall", "elo_state_hard", "elo_state_clay", "elo_state_grass",
               "mu_bar_elo", "mu_bar_hard", "mu_bar_clay", "mu_bar_grass",
               "kal_mu", "kal_var", "days_since_last", "matches_7d", "prev_retired", "prev_match_3set",
+              "bl_has_state", "bl_kal_s", "bl_kal_r", "bl_kal_g", "bl_rank_mom_180d", "bl_height_cm",
+              "bl_ret_decay_10d", "bl_ret_decay_21d", "bl_mins_3d", "bl_sets_3d", "bl_games_3d",
               "data_freshness",
           }
           missing = req - set(v7.columns)
           assert not missing, f"v7_ratings.parquet missing v7.2 columns: {missing}"
-          for col in ("kal_mu", "kal_var", "days_since_last", "matches_7d", "prev_retired", "prev_match_3set", "data_freshness"):
+          for col in (
+              "kal_mu", "kal_var", "days_since_last", "matches_7d", "prev_retired", "prev_match_3set",
+              "bl_has_state", "bl_kal_s", "bl_kal_r", "bl_kal_g", "bl_rank_mom_180d", "bl_height_cm",
+              "bl_ret_decay_10d", "bl_ret_decay_21d", "bl_mins_3d", "bl_sets_3d", "bl_games_3d",
+              "data_freshness",
+          ):
               assert v7[col].notna().all(), f"v7_ratings.parquet has NaNs in {col}"
           fresh = json.loads(v7["data_freshness"].iloc[0])
           for k in ("atp_tour", "atp_lower", "wta_tour", "wta_lower"):

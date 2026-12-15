@@ -34,6 +34,7 @@ dropshotdata/blog/us_open_2026_drawonly.json
 dropshotdata/blog/upcoming_draw.json
 dropshotdata/blog/v7_r1_lean_models/
 dropshotdata/blog/v7_r1_lean_models.zip
+dropshotdata/blog/v7_base_layer_model.json
 
 # wrangler's local cache/temp dir (created wherever it's invoked from)
 .wrangler/

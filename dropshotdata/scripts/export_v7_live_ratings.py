@@ -33,6 +33,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import _common
 import age_decay_projection as adp
+import base_layer_model as blm
 import bridge_tennismylife as bridge
 import derivative_markets_gh as dmg
 import elo_raw_ratings_for_xgb as elo_xgb
@@ -267,8 +268,15 @@ def _score_r1_l2_lean(
     h2h_diff: float,
     tmin_diff: float,
     bundle: dict[str, Any],
-) -> float:
-    """Exact antisymmetric R1_L2_Offset_Lean inference (v6_gh + v6_offset + m3_fatigue + L2 head)."""
+    *,
+    is_indoor: bool = False,
+    altitude_m: float = 0.0,
+    tourney_cpi: float = 0.0,
+    p1_entry: str = "",
+    p2_entry: str = "",
+    base_layer_model: dict[str, Any] | None = None,
+) -> tuple[float, bool, float]:
+    """Exact antisymmetric R1_L2_Offset_Lean inference (v6_gh + v6_offset + m3_fatigue + L2/B5 head)."""
     meta = bundle["meta"]
     arms = bundle["arms"]
     xgb = bundle["xgb"]
@@ -513,8 +521,45 @@ def _score_r1_l2_lean(
     w_std = meta["w_std"]
     sd = meta["sd"]
     aux_vals = [_f(feat_row[c], 0.0) for c in meta["aux_lean"]]
-    eta = w_std[0] * L_v6 + w_std[1] * L_m3 + sum(w_std[2 + k] * (aux_vals[k] / sd[k]) for k in range(len(aux_vals)))
-    return max(1e-4, min(1.0 - 1e-4, _sigmoid(eta)))
+    eta_legacy = w_std[0] * L_v6 + w_std[1] * L_m3 + sum(w_std[2 + k] * (aux_vals[k] / sd[k]) for k in range(len(aux_vals)))
+
+    bl_applied = False
+    bl_delta = 0.0
+    eta = eta_legacy
+    if (
+        isinstance(base_layer_model, dict)
+        and blm.has_base_layer_state(r1)
+        and blm.has_base_layer_state(r2)
+    ):
+        jh = base_layer_model.get("joint_head") or {}
+        w_b = jh.get("w_base") or []
+        sd_b = base_layer_model.get("sd_base") or []
+        if len(w_b) == 2 + len(aux_vals) and len(sd_b) == len(aux_vals):
+            eta_base = (
+                float(w_b[0]) * L_v6
+                + float(w_b[1]) * L_m3
+                + sum(float(w_b[2 + k]) * (aux_vals[k] / max(float(sd_b[k]), 1e-6)) for k in range(len(aux_vals)))
+            )
+            ext_off = blm.predict_base_layer_logit_offset(
+                r1,
+                r2,
+                surface=s_key,
+                is_indoor=is_indoor,
+                altitude_m=altitude_m,
+                tourney_cpi=tourney_cpi,
+                model_json=base_layer_model,
+                tour=t_key,
+                best_of=int(best_of),
+                match_date=match_date,
+                p1_entry=p1_entry,
+                p2_entry=p2_entry,
+                mode="joint_ext",
+            )
+            eta = eta_base + ext_off
+            bl_applied = True
+            bl_delta = float(eta - eta_legacy)
+
+    return max(1e-4, min(1.0 - 1e-4, _sigmoid(eta))), bl_applied, bl_delta
 
 
 def compute_matchup_base_spw(
@@ -684,19 +729,41 @@ def price_v7_matchup(
     h2h_diff: float = 0.0,
     tmin_diff: float = 0.0,
     is_indoor: bool = False,
+    altitude_m: float = 0.0,
+    tourney_cpi: float = 0.0,
+    tourney_name: str | None = None,
+    p1_entry: str = "",
+    p2_entry: str = "",
+    base_layer_model: dict[str, Any] | None = None,
 ) -> dict[str, float | str]:
-    """Price exact antisymmetric v7.2 R1_L2_Offset_Lean match win prob + 2D GH Set Betting.
+    """Price exact antisymmetric v7.2 R1_L2_Offset_Lean (+ 64-feature B5 base layer) & 2D GH Set Betting.
 
-    Uses frozen `R1_L2_Offset_Lean` booster bundle when available alongside rich player state
-    in `v7_ratings.parquet` (0.58838 OOS Pinnacle Closing LL); falls back seamlessly to
-    OOS-calibrated Ridge BT + fast-form differential if the bundle or Elo/Hier fields are absent.
+    Uses frozen `R1_L2_Offset_Lean` booster bundle + `v7_base_layer_model.json` when available
+    alongside rich player state in `v7_ratings.parquet`; falls back seamlessly to OOS-calibrated
+    Ridge BT + fast-form differential if the bundle or Elo/Hier fields are absent.
     """
     t_key = str(tour or "wta").lower()
     s_key = str(surface or "Hard").lower()
     scol = SURF_COL.get(s_key, "ridge_bt_hard")
 
+    eff_alt = float(altitude_m or 0.0)
+    eff_indoor = bool(is_indoor)
+    if tourney_name:
+        env_alt, env_ind, _ = blm.lookup_venue_env(t_key, tourney_name, s_key)
+        if eff_alt == 0.0:
+            eff_alt = float(env_alt)
+        if env_ind >= 0.5:
+            eff_indoor = True
+
     var1 = max(0.0, _f(r1.get("ridge_bt_var"), 0.04))
     var2 = max(0.0, _f(r2.get("ridge_bt_var"), 0.04))
+
+    both_have_bl = blm.has_base_layer_state(r1) and blm.has_base_layer_state(r2)
+    bl_mod = (
+        base_layer_model
+        if base_layer_model is not None
+        else (blm.load_base_layer_model() if both_have_bl else None)
+    )
 
     bundle = _load_r1_lean_bundle()
     has_rich = (
@@ -704,11 +771,15 @@ def price_v7_matchup(
         and r1.get("elo_overall") is not None and math.isfinite(_f(r1.get("elo_overall"), float("nan")))
         and r2.get("elo_overall") is not None and math.isfinite(_f(r2.get("elo_overall"), float("nan")))
     )
+    bl_applied = False
+    bl_logit_offset = 0.0
     if has_rich:
-        p_win_1 = _score_r1_l2_lean(
+        p_win_1, bl_applied, bl_logit_offset = _score_r1_l2_lean(
             r1, r2, tour=t_key, surface=s_key, best_of=int(best_of),
             match_date=match_date, round_label=round_label, tourney_level=tourney_level,
             h2h_diff=h2h_diff, tmin_diff=tmin_diff, bundle=bundle,
+            is_indoor=eff_indoor, altitude_m=eff_alt, tourney_cpi=float(tourney_cpi or 0.0),
+            p1_entry=p1_entry, p2_entry=p2_entry, base_layer_model=bl_mod,
         )
         engine = "r1_l2_lean"
     else:
@@ -720,6 +791,24 @@ def price_v7_matchup(
         b_fast = FAST_DELTA_WEIGHT_BY_TOUR.get(t_key, 2.74)
         atten = 1.0 / math.sqrt(1.0 + (math.pi / 8.0) * (var1 + var2))
         eta = (b_tot * (theta1 - theta2) + b_fast * (fast1 - fast2)) * atten
+        if bl_mod is not None and both_have_bl:
+            bl_logit_offset = blm.predict_base_layer_logit_offset(
+                r1,
+                r2,
+                surface=s_key,
+                is_indoor=eff_indoor,
+                altitude_m=eff_alt,
+                tourney_cpi=float(tourney_cpi or 0.0),
+                model_json=bl_mod,
+                tour=t_key,
+                best_of=int(best_of),
+                match_date=match_date,
+                p1_entry=p1_entry,
+                p2_entry=p2_entry,
+                mode="pure",
+            )
+            eta = eta + bl_logit_offset
+            bl_applied = True
         p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid(eta)))
         engine = "ridge_bt_v71"
 
@@ -742,7 +831,7 @@ def price_v7_matchup(
         p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid(_logit(p_win_1) + chall_fatigue_shift)))
 
     base_spw = compute_matchup_base_spw(
-        r1, r2, tour=t_key, surface=s_key, tourney_cpi_spw=tourney_cpi_spw, is_indoor=is_indoor
+        r1, r2, tour=t_key, surface=s_key, tourney_cpi_spw=tourney_cpi_spw, is_indoor=eff_indoor
     )
     sb = dmg.price_set_betting_from_match_prob(
         np.array([p_win_1]),
@@ -759,6 +848,8 @@ def price_v7_matchup(
         "base_spw": float(base_spw),
         "p_win_1": float(p_win_1),
         "p_win_2": float(1.0 - p_win_1),
+        "base_layer_applied": bool(bl_applied),
+        "base_layer_logit_offset": float(bl_logit_offset),
         "wta_kalman_blend_applied": bool(wta_kal_blend_used),
         "challenger_fatigue_logit_shift": float(chall_fatigue_shift),
         "exp_total_games": float(sb["exp_total_games"].iloc[0]),
@@ -1541,6 +1632,11 @@ def build_v7_ratings_table(
         raw_matches if raw_matches is not None else bridged_df,
         as_of_by_tour,
     )
+    bl_states, _bl_sf_bases = blm.compute_live_base_layer_states(
+        raw_matches=raw_matches if raw_matches is not None else bridged_df,
+        as_of_by_tour=as_of_by_tour,
+        dd_root=DD,
+    )
 
     rows = []
     for tour in ("atp", "wta"):
@@ -1708,6 +1804,9 @@ def build_v7_ratings_table(
                 "mu_bar_clay": mb_clay,
                 "mu_bar_grass": mb_grass,
             }
+            bls = bl_states.get(uid) or blm.default_player_base_layer_state(tour)
+            for bl_col in blm.BL_PLAYER_STATE_COLS:
+                rec_out[bl_col] = float(bls[bl_col])
             rows.append(rec_out)
 
     df_out = pd.DataFrame(rows).sort_values(["tour", "ridge_bt_overall"], ascending=[True, False]).reset_index(drop=True)
@@ -1715,7 +1814,39 @@ def build_v7_ratings_table(
 
 
 def build_tourney_cpi_table(prior_matches: float = 40.0) -> pd.DataFrame:
-    """Build empirical tournament court-speed (SPW CPI proxy) table from frozen Sackmann (2015-2025) + live TML (2026+)."""
+    """Build empirical tournament court-speed (SPW CPI + B4 composite CPI/env) table from 2015+ matches."""
+    cpi_use = {
+        "tourney_name", "surface", "score", "best_of",
+        "w_svpt", "w_ace", "w_1stWon", "w_2ndWon",
+        "l_svpt", "l_ace", "l_1stWon", "l_2ndWon",
+    }
+
+    def _extract_cpi_frame(d: pd.DataFrame, tour: str) -> pd.DataFrame:
+        if d.empty or "w_svpt" not in d.columns:
+            return pd.DataFrame()
+        for col in ("w_svpt", "w_ace", "w_1stWon", "w_2ndWon", "l_svpt", "l_ace", "l_1stWon", "l_2ndWon"):
+            d[col] = pd.to_numeric(d.get(col), errors="coerce") if col in d.columns else np.nan
+        tot_pt = d["w_svpt"] + d["l_svpt"]
+        tot_w = d["w_1stWon"] + d["w_2ndWon"] + d["l_1stWon"] + d["l_2ndWon"]
+        tot_ace = d["w_ace"].fillna(0.0) + d["l_ace"].fillna(0.0)
+        d["m_spw"] = np.where(tot_pt >= 40, tot_w / tot_pt, np.nan)
+        d["svpt_tot"] = np.where(tot_pt >= 30, tot_pt, 0.0)
+        d["won_tot"] = np.where(tot_pt >= 30, tot_w, 0.0)
+        d["ace_tot"] = np.where(tot_pt >= 30, tot_ace, 0.0)
+        n_sets = np.zeros(len(d), dtype=np.float64)
+        n_tbs = np.zeros(len(d), dtype=np.float64)
+        if "score" in d.columns:
+            bos = pd.to_numeric(d.get("best_of"), errors="coerce").fillna(3).to_numpy(dtype=np.int32)
+            for idx_s, (sc, bo) in enumerate(zip(d["score"].values, bos)):
+                ns, _, _, ntb, _, iret, iwo = blm.parse_score_full(sc, int(bo))
+                if not iwo and not iret and ns > 0:
+                    n_sets[idx_s] = float(ns)
+                    n_tbs[idx_s] = float(ntb)
+        d["sets_tot"] = n_sets
+        d["tbs_tot"] = n_tbs
+        d["tour"] = tour
+        return d[["tour", "tourney_name", "surface", "m_spw", "svpt_tot", "won_tot", "ace_tot", "sets_tot", "tbs_tot"]].dropna(subset=["tourney_name", "surface", "m_spw"])
+
     parts = []
     raw_dir = DD / "raw" / "github"
     if raw_dir.exists():
@@ -1727,62 +1858,70 @@ def build_tourney_cpi_table(prior_matches: float = 40.0) -> pd.DataFrame:
                 if not (stem_yr.isdigit() and 2015 <= int(stem_yr) < bridge.FIRST_TML_SEASON):
                     continue
                 try:
-                    d = pd.read_csv(
-                        fp,
-                        usecols=lambda c: c in {"tourney_name", "surface", "w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon"},
-                        low_memory=False,
-                    )
+                    d = pd.read_csv(fp, usecols=lambda c: c in cpi_use, low_memory=False)
                 except Exception:
                     continue
-                if d.empty or "w_svpt" not in d.columns:
-                    continue
-                for col in ("w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon"):
-                    d[col] = pd.to_numeric(d.get(col), errors="coerce")
-                tot_pt = d["w_svpt"] + d["l_svpt"]
-                tot_w = d["w_1stWon"] + d["w_2ndWon"] + d["l_1stWon"] + d["l_2ndWon"]
-                d["m_spw"] = np.where(tot_pt >= 40, tot_w / tot_pt, np.nan)
-                d["tour"] = tour
-                parts.append(d[["tour", "tourney_name", "surface", "m_spw"]].dropna())
+                ext = _extract_cpi_frame(d, tour)
+                if not ext.empty:
+                    parts.append(ext)
 
     tml_dir = DD / "raw" / "tml"
     if tml_dir.exists():
         for tour, pat in (("atp", "tml_atp_20*.csv"), ("wta", "tml_wta_20*.csv")):
             for fp in sorted(tml_dir.glob(pat)):
                 try:
-                    d = pd.read_csv(
-                        fp,
-                        usecols=lambda c: c in {"tourney_name", "surface", "w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon"},
-                        low_memory=False,
-                    )
+                    d = pd.read_csv(fp, usecols=lambda c: c in cpi_use, low_memory=False)
                 except Exception:
                     continue
-                if d.empty or "w_svpt" not in d.columns:
-                    continue
-                for col in ("w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon"):
-                    d[col] = pd.to_numeric(d.get(col), errors="coerce")
-                tot_pt = d["w_svpt"] + d["l_svpt"]
-                tot_w = d["w_1stWon"] + d["w_2ndWon"] + d["l_1stWon"] + d["l_2ndWon"]
-                d["m_spw"] = np.where(tot_pt >= 40, tot_w / tot_pt, np.nan)
-                d["tour"] = tour
-                parts.append(d[["tour", "tourney_name", "surface", "m_spw"]].dropna())
+                ext = _extract_cpi_frame(d, tour)
+                if not ext.empty:
+                    parts.append(ext)
 
     if not parts:
-        return pd.DataFrame(columns=["tour", "tourney_name", "surface", "n_matches", "cpi_spw_eb", "cpi_spw_delta"])
+        return pd.DataFrame(
+            columns=["tour", "tourney_name", "surface", "n_matches", "cpi_spw_eb", "cpi_spw_delta", "bl_tourney_cpi", "altitude_m", "is_indoor"]
+        )
     df = pd.concat(parts, ignore_index=True)
     df["surface_l"] = df["surface"].astype(str).str.lower()
+    sf_tot = df.groupby(["tour", "surface_l"], as_index=False)[["svpt_tot", "won_tot", "ace_tot", "sets_tot", "tbs_tot"]].sum()
+    sf_tot["sf_ace"] = np.where(sf_tot["svpt_tot"] > 100, sf_tot["ace_tot"] / sf_tot["svpt_tot"], 0.065)
+    sf_tot["sf_spw"] = np.where(sf_tot["svpt_tot"] > 100, sf_tot["won_tot"] / sf_tot["svpt_tot"], 0.61)
+    sf_tot["sf_tb"] = np.where(sf_tot["sets_tot"] > 20, sf_tot["tbs_tot"] / sf_tot["sets_tot"], 0.16)
+
     agg = df.groupby(["tour", "tourney_name", "surface_l"], as_index=False).agg(
         n_matches=("m_spw", "count"),
         sum_spw=("m_spw", "sum"),
+        svpt_tot=("svpt_tot", "sum"),
+        won_tot=("won_tot", "sum"),
+        ace_tot=("ace_tot", "sum"),
+        sets_tot=("sets_tot", "sum"),
+        tbs_tot=("tbs_tot", "sum"),
     )
+    agg = agg.merge(sf_tot[["tour", "surface_l", "sf_ace", "sf_spw", "sf_tb"]], on=["tour", "surface_l"], how="left")
     agg["base_spw"] = [
         BASE_SPW_BY_TOUR_SURFACE.get((t, s), BASE_SPW_BY_TOUR.get(t, 0.600))
         for t, s in zip(agg["tour"], agg["surface_l"])
     ]
     agg["cpi_spw_eb"] = ((agg["sum_spw"] + prior_matches * agg["base_spw"]) / (agg["n_matches"] + prior_matches)).round(4)
     agg["cpi_spw_delta"] = (agg["cpi_spw_eb"] - agg["base_spw"]).round(4)
-    return agg[["tour", "tourney_name", "surface_l", "n_matches", "cpi_spw_eb", "cpi_spw_delta"]].rename(
-        columns={"surface_l": "surface"}
-    ).sort_values(["tour", "n_matches"], ascending=[True, False]).reset_index(drop=True)
+
+    pseudo_pts = 3500.0
+    pseudo_sets = 80.0
+    ace_idx = (agg["ace_tot"] + pseudo_pts * agg["sf_ace"]) / (agg["svpt_tot"] + pseudo_pts)
+    spw_idx = (agg["won_tot"] + pseudo_pts * agg["sf_spw"]) / (agg["svpt_tot"] + pseudo_pts)
+    tb_idx = (agg["tbs_tot"] + pseudo_sets * agg["sf_tb"]) / (agg["sets_tot"] + pseudo_sets)
+    agg["bl_tourney_cpi"] = (
+        (ace_idx - agg["sf_ace"]) * 18.0
+        + (spw_idx - agg["sf_spw"]) * 10.0
+        + (tb_idx - agg["sf_tb"]) * 4.0
+    ).round(4)
+    envs = [blm.lookup_venue_env(t, tn, s) for t, tn, s in zip(agg["tour"], agg["tourney_name"], agg["surface_l"])]
+    agg["altitude_m"] = [round(e[0], 1) for e in envs]
+    agg["is_indoor"] = [int(e[1] >= 0.5) for e in envs]
+
+    return agg[
+        ["tour", "tourney_name", "surface_l", "n_matches", "cpi_spw_eb", "cpi_spw_delta", "bl_tourney_cpi", "altitude_m", "is_indoor"]
+    ].rename(columns={"surface_l": "surface"}).sort_values(["tour", "n_matches"], ascending=[True, False]).reset_index(drop=True)
 
 
 def _load_atp_futures_matches(min_year: int = 2019, max_year: int = 2025) -> pd.DataFrame:
@@ -1913,6 +2052,12 @@ def main() -> None:
         fat_nan = int(sub["days_since_last"].isna().sum() + sub["matches_7d"].isna().sum() + sub["prev_retired"].isna().sum())
         if kal_nan > 0 or fat_nan > 0:
             raise SystemExit(f"v7_ratings NaN FAIL: {tour} kal_nan={kal_nan}, fat_nan={fat_nan}")
+        bl_bad = int(sum((~np.isfinite(sub[c].to_numpy(dtype=float))).sum() for c in blm.BL_PLAYER_STATE_COLS))
+        bl_cov = float((sub["bl_has_state"] >= 0.5).mean())
+        if bl_bad > 0:
+            raise SystemExit(f"v7_ratings base-layer NaN/Inf FAIL: {tour} bl_bad={bl_bad}")
+        if bl_cov < 0.85:
+            raise SystemExit(f"v7_ratings base-layer coverage FAIL: {tour} bl_cov={100*bl_cov:.1f}% < 85%")
         asof_s = pd.to_datetime(sub["ratings_as_of"], errors="coerce")
         lmd_s = pd.to_datetime(sub["last_match_date"], errors="coerce")
         real_dsl = (asof_s - lmd_s).dt.days
@@ -1947,8 +2092,8 @@ def main() -> None:
         )
         if max_dt0_err >= 1e-6:
             raise SystemExit(f"v7_ratings M6_EloLag dt=0 identity FAIL: {tour} max_err={max_dt0_err:.3e}")
-        print(f"  [{tour.upper()}] {len(sub):,} active players (as of {sub['ratings_as_of'].iloc[0]}, Elo cov={100*elo_cov:.1f}%, mu_bar_bad=0, dt0_err={max_dt0_err:.2e}, kal_nan=0, fat_nan=0, stale_fab=0). Top 5:")
-        print(sub[["player_name", "ridge_bt_overall", "kal_mu", "kal_var", "elo_overall", "days_since_last", "matches_7d", "prev_retired"]].head(5).to_string(index=False))
+        print(f"  [{tour.upper()}] {len(sub):,} active players (as of {sub['ratings_as_of'].iloc[0]}, Elo cov={100*elo_cov:.1f}%, BL cov={100*bl_cov:.1f}%, bl_bad=0, mu_bar_bad=0, dt0_err={max_dt0_err:.2e}, kal_nan=0, fat_nan=0, stale_fab=0). Top 5:")
+        print(sub[["player_name", "ridge_bt_overall", "kal_mu", "elo_overall", "bl_kal_s", "bl_kal_r", "bl_kal_g", "bl_rank_mom_180d", "bl_height_cm"]].head(5).to_string(index=False))
 
     _common.write_snappy_parquet(v7_df, OUT_PATH, index=False)
     print(f"Wrote {OUT_PATH} ({len(v7_df):,} rows, {len(v7_df.columns)} cols) in {time.time() - t0:.1f}s")
