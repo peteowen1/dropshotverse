@@ -132,29 +132,47 @@ jobs:
           for t in ("atp", "wta"):
               print(t, d[d.tour == t].nlargest(5, "bt_rating")[["player_name", "elo_overall", "bt_rating"]].to_string(index=False))
           import json
+          import sys
+          import numpy as np
+          sys.path.insert(0, "dropshotdata/scripts")
+          import base_layer_model as blm
           v7 = pd.read_parquet("dropshotdata/blog/v7_ratings.parquet")
           req = {
               "ridge_bt_overall", "elo_overall", "rsr_a", "set_elo",
               "elo_state_overall", "elo_state_hard", "elo_state_clay", "elo_state_grass",
               "mu_bar_elo", "mu_bar_hard", "mu_bar_clay", "mu_bar_grass",
               "kal_mu", "kal_var", "days_since_last", "matches_7d", "prev_retired", "prev_match_3set",
-              "bl_has_state", "bl_kal_s", "bl_kal_r", "bl_kal_g", "bl_rank_mom_180d", "bl_height_cm",
-              "bl_ret_decay_10d", "bl_ret_decay_21d", "bl_mins_3d", "bl_sets_3d", "bl_games_3d",
               "data_freshness",
-          }
+          } | set(blm.BL_PLAYER_STATE_COLS)
           missing = req - set(v7.columns)
           assert not missing, f"v7_ratings.parquet missing v7.2 columns: {missing}"
           for col in (
               "kal_mu", "kal_var", "days_since_last", "matches_7d", "prev_retired", "prev_match_3set",
-              "bl_has_state", "bl_kal_s", "bl_kal_r", "bl_kal_g", "bl_rank_mom_180d", "bl_height_cm",
-              "bl_ret_decay_10d", "bl_ret_decay_21d", "bl_mins_3d", "bl_sets_3d", "bl_games_3d",
               "data_freshness",
           ):
               assert v7[col].notna().all(), f"v7_ratings.parquet has NaNs in {col}"
+          for col in blm.BL_PLAYER_STATE_COLS:
+              vals = v7[col].to_numpy(dtype=float)
+              assert np.all(np.isfinite(vals)), f"v7_ratings.parquet has non-finite values in {col}"
           fresh = json.loads(v7["data_freshness"].iloc[0])
           for k in ("atp_tour", "atp_lower", "wta_tour", "wta_lower"):
               assert fresh.get(k) and fresh[k] > "2026-06-05", f"stale live feed {k}={fresh.get(k)} in data_freshness={fresh}"
-          print(f"v7_ratings.parquet verified: {v7.shape} (Elo cov={100*v7['elo_overall'].notna().mean():.1f}%, freshness={fresh})")
+          print(f"v7_ratings.parquet verified: {v7.shape} (48 bl_* cols finite, Elo cov={100*v7['elo_overall'].notna().mean():.1f}%, freshness={fresh})")
+          cpi = pd.read_parquet("dropshotdata/blog/v7_tourney_cpi.parquet")
+          cpi_req = {"tour", "tourney_name", "surface", "n_matches", "cpi_spw_eb", "cpi_spw_delta", "bl_tourney_cpi", "altitude_m", "is_indoor"}
+          cpi_missing = cpi_req - set(cpi.columns)
+          assert not cpi_missing, f"v7_tourney_cpi.parquet missing columns: {cpi_missing}"
+          for col in ("bl_tourney_cpi", "altitude_m", "is_indoor"):
+              assert np.all(np.isfinite(cpi[col].to_numpy(dtype=float))), f"v7_tourney_cpi.parquet non-finite in {col}"
+          print(f"v7_tourney_cpi.parquet verified: {cpi.shape}")
+          with open("dropshotdata/blog/v7_base_layer_model.json", encoding="utf-8") as fh:
+              bl_mod = json.load(fh)
+          assert len(bl_mod.get("feature_names", [])) == 64, "v7_base_layer_model.json expected 64 feature_names"
+          assert len(bl_mod.get("sd_ext", [])) == 64 and np.all(np.isfinite(bl_mod["sd_ext"]))
+          for hk in ("joint_head", "scaled_offset_head", "pure_offset_head"):
+              w_ext = np.asarray(bl_mod[hk]["w_ext"], dtype=float)
+              assert len(w_ext) == 64 and np.all(np.isfinite(w_ext)), f"invalid {hk}.w_ext"
+          print(f"v7_base_layer_model.json verified: {bl_mod.get('model_version')} (64 features)")
           EOF
 
       - uses: actions/setup-node@v7
@@ -191,6 +209,15 @@ jobs:
               echo "::warning::v7 CPI upload attempt $attempt failed"; sleep $(( 2 ** attempt ))
               [ $attempt -eq 3 ] && exit 1
             done
+          fi
+          if [ -f dropshotdata/blog/v7_base_layer_model.json ]; then
+            for attempt in 1 2 3; do
+              wrangler r2 object put inthegame-data/tennis/v7_base_layer_model.json --file dropshotdata/blog/v7_base_layer_model.json --content-type "application/json" --cache-control "public, max-age=300" --remote && break
+              echo "::warning::v7 base-layer model upload attempt $attempt failed"; sleep $(( 2 ** attempt ))
+              [ $attempt -eq 3 ] && exit 1
+            done
+          else
+            echo "::error::v7_base_layer_model.json not produced"; exit 1
           fi
 
       - name: Verify the published copy

@@ -76,6 +76,9 @@ def main() -> None:
         raise SystemExit("wrangler not found on PATH")
 
     files = [f for f in sorted(BLOG_DIR.glob("*.parquet")) if f.name not in SKIP_LEGACY_FILES]
+    bl_model_file = BLOG_DIR / "v7_base_layer_model.json"
+    if bl_model_file.exists():
+        files.append(bl_model_file)
     if not files:
         raise SystemExit(f"No parquet files found in {BLOG_DIR} - run build_blog_data.py first")
 
@@ -107,8 +110,11 @@ def main() -> None:
         # encoding/errors explicit: wrangler's own banner has a unicode emoji
         # that crashes the default cp1252 decode on Windows otherwise
         # (confirmed - upload itself succeeds, only output-capture crashed).
-        r = subprocess.run([wrangler, "r2", "object", "put", key, "--file", str(f),
-                           "--cache-control", "public, max-age=300", "--remote"],
+        cmd = [wrangler, "r2", "object", "put", key, "--file", str(f),
+               "--cache-control", "public, max-age=300", "--remote"]
+        if f.suffix.lower() == ".json":
+            cmd.extend(["--content-type", "application/json"])
+        r = subprocess.run(cmd,
                           capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode != 0:
             log(r.stdout)

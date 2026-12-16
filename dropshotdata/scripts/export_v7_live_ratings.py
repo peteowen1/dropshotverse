@@ -118,6 +118,7 @@ FATIGUE_ROUND_ORDER: dict[str, int] = {
 
 _BUNDLE_CACHE: dict[str, Any] | None = None
 _BUNDLE_CHECKED = False
+_LAST_BL_SF_BASES: dict[str, dict[str, dict[str, float]]] | None = None
 
 
 def _sigmoid(x: float) -> float:
@@ -1632,11 +1633,13 @@ def build_v7_ratings_table(
         raw_matches if raw_matches is not None else bridged_df,
         as_of_by_tour,
     )
+    global _LAST_BL_SF_BASES
     bl_states, _bl_sf_bases = blm.compute_live_base_layer_states(
         raw_matches=raw_matches if raw_matches is not None else bridged_df,
         as_of_by_tour=as_of_by_tour,
         dd_root=DD,
     )
+    _LAST_BL_SF_BASES = _bl_sf_bases
 
     rows = []
     for tour in ("atp", "wta"):
@@ -2011,6 +2014,94 @@ def _normalize_wta_itf_tiers(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _is_valid_tour_surface_baselines(sf_bases: Any) -> bool:
+    if not isinstance(sf_bases, dict):
+        return False
+    for tour in ("atp", "wta"):
+        tmap = sf_bases.get(tour)
+        if not isinstance(tmap, dict):
+            return False
+        for surf in ("hard", "clay", "grass"):
+            smap = tmap.get(surf)
+            if not isinstance(smap, dict):
+                return False
+            for k in ("s1_in", "s1_won", "s2_won", "spw"):
+                v = smap.get(k)
+                if v is None or not math.isfinite(float(v)):
+                    return False
+    return True
+
+
+def ensure_base_layer_model_json(
+    out_path: Path | None = None,
+    sf_bases: dict[str, dict[str, dict[str, float]]] | None = None,
+    *,
+    allow_remote: bool = True,
+) -> dict[str, Any]:
+    """Ensure `v7_base_layer_model.json` is materialized, schema-verified, and synced with live baselines.
+
+    On local dev runs with training parquets, fits if absent; on fresh GHA runners without
+    local tune_scratch parquets, fetches the canonical frozen weights from R2, refreshes
+    `tour_surface_baselines` from the just-computed live state machine, validates all 64
+    features and finite head weights, and writes `out_path` ready for R2 upload.
+    """
+    target = out_path or blm.BASE_LAYER_MODEL_PATH
+    model_json: dict[str, Any] | None = None
+
+    if target.exists():
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and len(loaded.get("feature_names") or []) == len(blm.EXT_FEATURE_NAMES):
+                model_json = loaded
+        except Exception:
+            model_json = None
+
+    if model_json is None and allow_remote:
+        model_json = blm.load_base_layer_model(model_path=target, allow_remote=True)
+
+    if model_json is None:
+        wf_p = SCRATCH_DIR / "wf_v7_tennis_physics_offset_2019_2026.parquet"
+        bl_p = SCRATCH_DIR / "base_layer_causal_features_2019_2026.parquet"
+        if wf_p.exists() and bl_p.exists():
+            model_json = blm.fit_and_verify_base_layer_model(
+                wf_path=wf_p,
+                feat_path=bl_p,
+                tour_surface_baselines=sf_bases,
+                verify_oos=True,
+            )
+
+    if not isinstance(model_json, dict):
+        raise SystemExit(
+            f"v7_base_layer_model.json could not be loaded or built at {target} "
+            "(remote R2 copy unavailable and local training parquets absent)"
+        )
+
+    out_obj = json.loads(json.dumps(model_json))
+    if _is_valid_tour_surface_baselines(sf_bases):
+        out_obj["tour_surface_baselines"] = sf_bases
+    out_obj["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+    # Strict schema and finiteness verification before writing
+    n_ext = len(blm.EXT_FEATURE_NAMES)
+    if list(out_obj.get("feature_names") or []) != list(blm.EXT_FEATURE_NAMES):
+        raise SystemExit(f"v7_base_layer_model.json feature_names mismatch (expected {n_ext} features)")
+    sd_ext = np.asarray(out_obj.get("sd_ext") or [], dtype=np.float64)
+    if len(sd_ext) != n_ext or not np.all(np.isfinite(sd_ext)):
+        raise SystemExit("v7_base_layer_model.json invalid or non-finite sd_ext")
+    for head_key in ("joint_head", "scaled_offset_head", "pure_offset_head"):
+        head = out_obj.get(head_key) or {}
+        w_ext = np.asarray(head.get("w_ext") or [], dtype=np.float64)
+        if len(w_ext) != n_ext or not np.all(np.isfinite(w_ext)):
+            raise SystemExit(f"v7_base_layer_model.json invalid or non-finite {head_key}.w_ext")
+    w_base = np.asarray((out_obj.get("joint_head") or {}).get("w_base") or [], dtype=np.float64)
+    if len(w_base) != 2 + len(blm.AUX_LEAN) or not np.all(np.isfinite(w_base)):
+        raise SystemExit("v7_base_layer_model.json invalid or non-finite joint_head.w_base")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(out_obj, indent=2), encoding="utf-8")
+    return out_obj
+
+
 def main() -> None:
     t0 = time.time()
     print("=== Building Dropshotverse v7.2 R1_L2_Offset_Lean Ratings (ATP + WTA) ===", flush=True)
@@ -2101,6 +2192,15 @@ def main() -> None:
     if not cpi_df.empty:
         _common.write_snappy_parquet(cpi_df, CPI_OUT_PATH, index=False)
         print(f"Wrote {CPI_OUT_PATH} ({len(cpi_df):,} tour-tournaments)")
+    bl_model = ensure_base_layer_model_json(
+        out_path=blm.BASE_LAYER_MODEL_PATH,
+        sf_bases=_LAST_BL_SF_BASES,
+        allow_remote=True,
+    )
+    print(
+        f"Wrote {blm.BASE_LAYER_MODEL_PATH} ({blm.BASE_LAYER_MODEL_PATH.stat().st_size:,} bytes, "
+        f"{len(bl_model['feature_names'])} features)"
+    )
 
 
 if __name__ == "__main__":
