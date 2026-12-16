@@ -1,11 +1,12 @@
 """Editable candidate model for Dropshotverse Derivatives (Set Betting & Total Games) autoresearch.
 
-Current version: `h4_b1_b2_fatigue_layoff_dispersion`
-Builds on running champion `h1_b5_base_layer_win_anchor` by calibrating format/tour-specific
-2D-GH match-level form-shock dispersion (`sigma_diff`, `sigma_sum` separately for ATP Bo3,
-ATP Bo5, WTA Bo3) and modulating `(log_sigma_diff, log_sigma_sum)` with strictly causal B1
-layoff/retirement and B2 fatigue/hangover signals via second-order Newton-Ridge tuned
-strictly on 2019-2024 LOYO CV.
+Current version: `h8_sparse_enet_mu0_plus_h4_sigma`
+Builds on running champion `h6_clean_b3_b4_hold_rate_mu0` by applying exact second-order
+proximal Elastic-Net (L1 + L2 coordinate descent) to symmetric B3/B4 physical serve/return/speed
+and format/surface `mu0` features, stacked with `h4`'s `(sigma_sum, sigma_diff)` dispersion.
+L1 pruning zeroes noisy/collinear features to cut week-to-week cluster SE while preserving
+full magnitude on high-SNR hold-rate physics; tuned strictly on 2019-2024 LOYO CV via
+`(-mean_d) * (0.5 * t_all + 0.5 * t_worst_yr)`.
 """
 from __future__ import annotations
 
@@ -49,11 +50,37 @@ B1_B2_DISP_COLS = [
     "b3_kal_w_unc_sum",
 ]
 
+MU0_ENET_NAMES = [
+    "kal_s_minus_r",
+    "b3_kal_s_mean",
+    "b3_kal_r_mean",
+    "b3_spw_excess",
+    "b3_hold_minus_break",
+    "b3_ewm_ace_rate_mean",
+    "b3_ewm_s1_won_mean",
+    "b3_ewm_s2_won_mean",
+    "b4_ht_mean_c",
+    "b4_is_indoor",
+    "b4_elevation_km",
+    "b4_tourney_cpi",
+    "b4_cpi_spw_excess",
+    "is_clay",
+    "is_grass",
+    "is_wta",
+    "is_bo5",
+    "is_bo5_x_clay",
+    "is_bo5_x_grass",
+]
+
 _DERIV_FEAT_CACHE: pd.DataFrame | None = None
 
 
 def _clip(x: np.ndarray) -> np.ndarray:
     return np.clip(np.asarray(x, dtype=np.float64), 1e-6, 1.0 - 1e-6)
+
+
+def _sig(x: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -30.0, 30.0)))
 
 
 def _load_deriv_feat_table() -> pd.DataFrame:
@@ -74,6 +101,122 @@ def _extract_disp_features(df: pd.DataFrame) -> np.ndarray:
     tbl = _load_deriv_feat_table()
     sub = tbl.reindex(_pair_keys_from_df(df))
     return sub[B1_B2_DISP_COLS].fillna(0.0).to_numpy(dtype=np.float64)
+
+
+def _extract_mu0_features(df: pd.DataFrame) -> np.ndarray:
+    tbl = _load_deriv_feat_table()
+    sub = tbl.reindex(_pair_keys_from_df(df))
+    kal_s = sub["b3_kal_s_mean"].fillna(0.0).to_numpy(dtype=np.float64)
+    kal_r = sub["b3_kal_r_mean"].fillna(0.0).to_numpy(dtype=np.float64)
+    spw_base = sub["b3_spw_base_sf"].fillna(0.0).to_numpy(dtype=np.float64)
+    spw_ex = sub["b3_spw_mean"].fillna(0.0).to_numpy(dtype=np.float64) - spw_base
+    hold_m_brk = (sub["b3_hold_prob_mean"] - sub["b3_break_prob_mean"]).fillna(0.0).to_numpy(dtype=np.float64)
+    cpi_ex = sub["b4_prior_cpi_spw"].fillna(0.0).to_numpy(dtype=np.float64) - spw_base
+    is_clay = df["is_clay"].to_numpy(dtype=np.float64)
+    is_grass = df["is_grass"].to_numpy(dtype=np.float64)
+    is_wta = df["is_wta"].to_numpy(dtype=np.float64)
+    is_bo5 = df["is_bo5"].to_numpy(dtype=np.float64)
+    return np.column_stack([
+        kal_s - kal_r,
+        kal_s,
+        kal_r,
+        spw_ex,
+        hold_m_brk,
+        sub["b3_ewm_ace_rate_mean"].fillna(0.0).to_numpy(dtype=np.float64),
+        sub["b3_ewm_s1_won_mean"].fillna(0.0).to_numpy(dtype=np.float64),
+        sub["b3_ewm_s2_won_mean"].fillna(0.0).to_numpy(dtype=np.float64),
+        sub["b4_ht_mean_c"].fillna(0.0).to_numpy(dtype=np.float64),
+        sub["b4_is_indoor"].fillna(0.0).to_numpy(dtype=np.float64),
+        sub["b4_elevation_km"].fillna(0.0).to_numpy(dtype=np.float64),
+        sub["b4_tourney_cpi"].fillna(0.0).to_numpy(dtype=np.float64),
+        cpi_ex,
+        is_clay,
+        is_grass,
+        is_wta,
+        is_bo5,
+        is_bo5 * is_clay,
+        is_bo5 * is_grass,
+    ])
+
+
+def _newton_enet_cd(
+    X_aug: np.ndarray,
+    g: np.ndarray,
+    h: np.ndarray,
+    l1_frac: float,
+    lam_l2: float,
+    max_iter: int = 100,
+) -> np.ndarray:
+    """Exact proximal coordinate descent on weighted quadratic Newton objective with L1 + L2.
+
+    Column 0 is the intercept (no L1 penalty, mild 0.1 * lam_l2 shrinkage toward default base_spw).
+    """
+    h_pos = np.maximum(h, 1e-4)
+    H = X_aug.T @ (h_pos[:, None] * X_aug)
+    b = X_aug.T @ g
+    p = X_aug.shape[1]
+    scale_g = float(np.max(np.abs(b[1:]))) if p > 1 else 0.0
+    alpha_l1 = float(l1_frac) * scale_g
+
+    w = np.zeros(p, dtype=np.float64)
+    Hw = np.zeros(p, dtype=np.float64)
+    for _ in range(max_iter):
+        max_dw = 0.0
+        for j in range(p):
+            wj_old = w[j]
+            rj = b[j] + Hw[j] - H[j, j] * wj_old
+            if j == 0:
+                wj_new = -rj / (H[0, 0] + 0.1 * lam_l2)
+            else:
+                if rj > alpha_l1:
+                    wj_new = -(rj - alpha_l1) / (H[j, j] + lam_l2)
+                elif rj < -alpha_l1:
+                    wj_new = -(rj + alpha_l1) / (H[j, j] + lam_l2)
+                else:
+                    wj_new = 0.0
+            dw = wj_new - wj_old
+            if dw != 0.0:
+                w[j] = wj_new
+                Hw += H[:, j] * dw
+                if abs(dw) > max_dw:
+                    max_dw = abs(dw)
+        if max_dw < 1e-7:
+            break
+    return w
+
+
+def _cluster_t_stat(diff_vec: np.ndarray, cluster_id: np.ndarray) -> tuple[float, float]:
+    """Return `(mean_diff, t_improve)` clustered by `tour_week` (positive `t_improve` = lower loss)."""
+    cl = np.asarray(cluster_id, dtype=str)
+    uniq, inv = np.unique(cl, return_inverse=True)
+    G = len(uniq)
+    if G < 3 or len(diff_vec) < 10:
+        return float(np.mean(diff_vec)), 0.0
+    cl_sum = np.bincount(inv, weights=diff_vec, minlength=G)
+    cl_cnt = np.bincount(inv, minlength=G).astype(np.float64)
+    n_tot = float(cl_cnt.sum())
+    mean_d = float(cl_sum.sum() / n_tot)
+    resid = cl_sum - mean_d * cl_cnt
+    var_d = (G / max(G - 1, 1)) * float(np.sum(resid * resid)) / (n_tot * n_tot)
+    se = float(np.sqrt(max(var_d, 1e-18)))
+    return mean_d, float(-mean_d / se)
+
+
+def _snr_gain_loyo_score(
+    diff_oof: np.ndarray,
+    years: np.ndarray,
+    tour_week: np.ndarray,
+) -> tuple[float, float, float, float]:
+    """Return `(score, mean_d, t_all, t_worst_yr)` balancing magnitude & cluster-t consistency."""
+    mean_d, t_all = _cluster_t_stat(diff_oof, tour_week)
+    yr_ts = []
+    for yr in sorted(np.unique(years)):
+        m = years == yr
+        _, t_yr = _cluster_t_stat(diff_oof[m], tour_week[m])
+        yr_ts.append(t_yr)
+    t_worst = float(min(yr_ts)) if yr_ts else 0.0
+    score = (-mean_d) * (0.5 * t_all + 0.5 * t_worst)
+    return float(score), float(mean_d), float(t_all), float(t_worst)
 
 
 def _group_ids(df: pd.DataFrame) -> np.ndarray:
@@ -241,8 +384,79 @@ def fit_candidate(train_df: pd.DataFrame) -> dict[str, Any]:
         w_u = _newton_ridge_step(Xs, g_u, h_u, best_lam)
         w_v = _newton_ridge_step(Xs, g_v, h_v, best_lam)
 
+    # Stage 3: Sparse Elastic-Net (L1+L2) on symmetric B3/B4 mu0 features stacked with H4 sigma
+    sig_sum_tr = np.exp(np.clip(u0 + np.clip(Xs @ w_u, -0.35, 0.35), np.log(0.02), np.log(0.65)))
+    sig_diff_tr = np.exp(np.clip(v0 + np.clip(Xs @ w_v, -0.35, 0.35), np.log(0.02), np.log(0.65)))
+    mu0_base_tr = np.log(np.clip(base_spw_tr, 0.42, 0.78) / (1.0 - np.clip(base_spw_tr, 0.42, 0.78)))
+
+    def _loss_at_mu0(mu0_vec: np.ndarray) -> np.ndarray:
+        spw_vec = np.clip(_sig(mu0_vec), 0.42, 0.78)
+        pr = gh_joint.price_joint_derivatives(
+            p_win_tr,
+            base_spw=spw_vec,
+            best_of=bo_tr,
+            sigma_sum_override=sig_sum_tr,
+            sigma_diff_override=sig_diff_tr,
+            n_quad=3,
+            n_iter=14,
+        )
+        return _per_match_joint_loss(train_df, pr)
+
+    eps_m = 0.05
+    Lm0 = _loss_at_mu0(mu0_base_tr)
+    Lm_p = _loss_at_mu0(mu0_base_tr + eps_m)
+    Lm_m = _loss_at_mu0(mu0_base_tr - eps_m)
+    g_m = (Lm_p - Lm_m) / (2.0 * eps_m)
+    h_m = np.clip((Lm_p - 2.0 * Lm0 + Lm_m) / (eps_m * eps_m), 1e-4, 4.0)
+
+    Xm_raw = _extract_mu0_features(train_df)
+    mu_xm = Xm_raw.mean(axis=0)
+    sd_xm = np.maximum(Xm_raw.std(axis=0), 1e-6)
+    Xms_aug = np.column_stack([np.ones(len(train_df), dtype=np.float64), (Xm_raw - mu_xm) / sd_xm])
+
+    # Precompute fold-standardized design matrices for fast LOYO Elastic-Net sweeps
+    fold_cache = []
+    for yr in uniq_yrs:
+        tr_m = years != yr
+        te_m = ~tr_m
+        mx_f = Xm_raw[tr_m].mean(axis=0)
+        sx_f = np.maximum(Xm_raw[tr_m].std(axis=0), 1e-6)
+        Xtr_f = np.column_stack([np.ones(int(tr_m.sum()), dtype=np.float64), (Xm_raw[tr_m] - mx_f) / sx_f])
+        Xte_f = np.column_stack([np.ones(int(te_m.sum()), dtype=np.float64), (Xm_raw[te_m] - mx_f) / sx_f])
+        fold_cache.append((tr_m, te_m, Xtr_f, Xte_f))
+
+    tour_week = train_df["tour_week"].to_numpy()
+    best_cfg = (0.0, 1e9)
+    best_score_m = -1e9
+    for l1_frac in (0.05, 0.15, 0.30, 0.45):
+        for lam_l2 in (600.0, 2000.0, 6000.0, 15000.0):
+            dm_oof = np.zeros(len(train_df), dtype=np.float64)
+            nnz_folds = []
+            for tr_m, te_m, Xtr_f, Xte_f in fold_cache:
+                wm_f = _newton_enet_cd(Xtr_f, g_m[tr_m], h_m[tr_m], l1_frac=l1_frac, lam_l2=lam_l2)
+                nnz_folds.append(int(np.sum(np.abs(wm_f[1:]) > 1e-7)))
+                dm_oof[te_m] = np.clip(Xte_f @ wm_f, -0.45, 0.45)
+            L_cand_oof = _loss_at_mu0(mu0_base_tr + dm_oof)
+            score_m, mean_d, t_all, t_worst = _snr_gain_loyo_score(L_cand_oof - Lm0, years, tour_week)
+            avg_nnz = float(np.mean(nnz_folds))
+            print(
+                f"  [H8 LOYO] l1={l1_frac:.2f} l2={lam_l2:7.1f} nnz={avg_nnz:4.1f} | "
+                f"dLoss={mean_d:+.6f} | t_all={t_all:+.2f} | t_worst={t_worst:+.2f} | score={score_m:+.6f}"
+            )
+            if mean_d < -1e-5 and t_all > 2.5 and t_worst > 1.0 and avg_nnz >= 2.0 and score_m > best_score_m:
+                best_score_m = score_m
+                best_cfg = (l1_frac, lam_l2)
+
+    l1_opt, l2_opt = best_cfg
+    if l2_opt >= 1e8:
+        w_mu0 = np.zeros(Xms_aug.shape[1], dtype=np.float64)
+    else:
+        w_mu0 = _newton_enet_cd(Xms_aug, g_m, h_m, l1_frac=l1_opt, lam_l2=l2_opt)
+        kept = [(MU0_ENET_NAMES[j], round(float(w_mu0[j + 1]), 5)) for j in range(len(MU0_ENET_NAMES)) if abs(w_mu0[j + 1]) > 1e-7]
+        print(f"  [H8 FULL] l1={l1_opt:.2f} l2={l2_opt:.1f} intercept={w_mu0[0]:+.5f} kept({len(kept)}): {kept}")
+
     return {
-        "name": "h4_b1_b2_fatigue_layoff_dispersion",
+        "name": "h8_sparse_enet_mu0_plus_h4_sigma",
         "b5_model": b5_model,
         "log_ss_grp": log_ss_grp,
         "log_sd_grp": log_sd_grp,
@@ -251,13 +465,25 @@ def fit_candidate(train_df: pd.DataFrame) -> dict[str, Any]:
         "w_u": w_u,
         "w_v": w_v,
         "lam_disp": best_lam,
+        "mu_xm": mu_xm,
+        "sd_xm": sd_xm,
+        "w_mu0": w_mu0,
+        "l1_frac": l1_opt,
+        "lam_l2": l2_opt,
     }
 
 
 def predict_candidate(model: dict[str, Any], test_x: pd.DataFrame) -> pd.DataFrame:
-    """Predict coherent Set Betting & Total Games with Bo3/Bo5/tour + B1/B2 form-shock dispersion."""
+    """Predict coherent Set Betting & Total Games with H4 dispersion + sparse Elastic-Net B3/B4 mu0."""
     p_win = b5_cand.predict_candidate(model["b5_model"], test_x)["pred_win"].to_numpy(dtype=np.float64)
-    base_spw = gh_joint.default_base_spw(test_x["tour"], test_x["surface"])
+    base_spw0 = gh_joint.default_base_spw(test_x["tour"], test_x["surface"])
+    mu0_base = np.log(np.clip(base_spw0, 0.42, 0.78) / (1.0 - np.clip(base_spw0, 0.42, 0.78)))
+
+    Xm_raw = _extract_mu0_features(test_x)
+    Xms_aug = np.column_stack([np.ones(len(test_x), dtype=np.float64), (Xm_raw - model["mu_xm"]) / model["sd_xm"]])
+    d_mu0 = np.clip(Xms_aug @ model["w_mu0"], -0.45, 0.45)
+    base_spw = np.clip(_sig(mu0_base + d_mu0), 0.42, 0.78)
+
     gids = _group_ids(test_x)
     X_raw = _extract_disp_features(test_x)
     Xs = (X_raw - model["mu_x"]) / model["sd_x"]

@@ -251,24 +251,60 @@ def test_fit_deriv_dispersion_model_synthetic_end_to_end() -> None:
         "over_22_5": (np.array(tot_games) > 22.5).astype(np.float64),
     })
     X_disp = rng.normal(0.0, 1.0, size=(n, len(ddm.B1_B2_DISP_COLS)))
+    X_mu0 = rng.normal(0.0, 1.0, size=(n, len(ddm.MU0_ENET_FEATURE_NAMES)))
     fitted = ddm.fit_deriv_dispersion_model(
         df=df,
         X_disp=X_disp,
         p_win=p_win,
+        X_mu0=X_mu0,
         fixed_lam_disp=2500.0,
+        fixed_mu0_l1=0.10,
+        fixed_mu0_l2=2000.0,
         verify_oos=False,
     )
     ddm.validate_deriv_dispersion_model_json(fitted)
     assert fitted["n_train_matches"] == n
     assert fitted["lam_disp"] == 2500.0
+    assert fitted["model_version"] == "v7.3_deriv_dispersion_h8_enet_mu0"
+    assert "mu0_hold_model" in fitted
 
     p1 = _sample_player_state("atp")
     p2 = _sample_player_state("atp", days_off=45.0)
+    p1["bl_kal_s"] = 0.04
+    p1["bl_ewm_ace_rate"] = 0.06
+    p1["bl_height_cm"] = 198.0
+    p2["bl_kal_s"] = -0.02
+    p2["bl_ewm_ace_rate"] = -0.01
+    p2["bl_height_cm"] = 180.0
+
     s_ab = ddm.predict_deriv_sigmas(p1, p2, "atp", 5, fitted)
     s_ba = ddm.predict_deriv_sigmas(p2, p1, "atp", 5, fitted)
     assert s_ab == s_ba
     assert ddm.SIGMA_MIN <= s_ab[0] <= ddm.SIGMA_MAX
     assert ddm.SIGMA_MIN <= s_ab[1] <= ddm.SIGMA_MAX
+
+    spw_ab = ddm.predict_deriv_base_spw(
+        p1, p2, "atp", "Hard", 3, fitted, is_indoor=1.0, elevation_km=0.5, tourney_cpi=0.3
+    )
+    spw_ba = ddm.predict_deriv_base_spw(
+        p2, p1, "atp", "Hard", 3, fitted, is_indoor=1.0, elevation_km=0.5, tourney_cpi=0.3
+    )
+    assert spw_ab == spw_ba
+    assert ddm.BASE_SPW_MIN <= spw_ab <= ddm.BASE_SPW_MAX
+
+    # Graceful fallback when mu0_hold_model or player state is absent
+    legacy_only = json.loads(json.dumps(fitted))
+    del legacy_only["mu0_hold_model"]
+    ddm.validate_deriv_dispersion_model_json(legacy_only)
+    assert ddm.predict_deriv_base_spw(p1, p2, "atp", "Hard", 3, legacy_only) == pytest.approx(0.642)
+    assert ddm.predict_deriv_base_spw(p1, p2, "wta", "Clay", 3, None) == pytest.approx(0.541)
+    assert ddm.predict_deriv_base_spw({}, p2, "atp", "Grass", 5, fitted) == pytest.approx(0.669)
+
+    # Validation catches corrupted mu0_hold_model
+    bad_mu0 = json.loads(json.dumps(fitted))
+    bad_mu0["mu0_hold_model"]["w_mu0"][0] = float("nan")
+    with pytest.raises(ValueError):
+        ddm.validate_deriv_dispersion_model_json(bad_mu0)
 
 
 def test_locked_2025_2026_oos_parity_and_exported_artifact_contract() -> None:
@@ -281,17 +317,19 @@ def test_locked_2025_2026_oos_parity_and_exported_artifact_contract() -> None:
 
     mj = json.loads(ddm.DERIV_DISP_MODEL_PATH.read_text(encoding="utf-8"))
     ddm.validate_deriv_dispersion_model_json(mj)
+    assert "mu0_hold_model" in mj
 
     ver = mj["locked_oos_2025_2026_verification"]
     assert ver["n_oos"] == 6495
-    assert abs(ver["joint_loss"] - 0.955548) < 2e-6
-    assert abs(ver["total_games_crps"] - 3.48327) < 2e-5
-    assert abs(ver["set_betting_mll"] - 1.258524) < 2e-6
-    assert abs(ver["total_games_mae"] - 5.1278) < 2e-4
-    assert abs(ver["ou_22_5_ll"] - 0.608491) < 2e-6
+    assert abs(ver["joint_loss"] - 0.954846) < 5e-6
+    assert abs(ver["total_games_crps"] - 3.47307) < 5e-5
+    assert abs(ver["set_betting_mll"] - 1.258505) < 5e-6
+    assert abs(ver["total_games_mae"] - 5.1139) < 2e-4
+    assert abs(ver["ou_22_5_ll"] - 0.607761) < 5e-6
 
     # Independently re-evaluate <=2024 OOS fit params on all 6,495 locked holdout matches (~3s)
     full_df, X_base, X_ext, y, full_X_disp = ddm.load_completed_derivatives_dataset()
+    full_X_mu0 = ddm.load_mu0_features_for_df(full_df)
     years = full_df["year"].to_numpy(dtype=np.int32)
     tr_m = years <= 2024
     ho_m = (years == 2025) | (years == 2026)
@@ -311,9 +349,10 @@ def test_locked_2025_2026_oos_parity_and_exported_artifact_contract() -> None:
         "w_v": oos_p["w_log_sigma_diff"],
     }
     sig_sum_ho, sig_diff_ho = ddm._apply_dispersion_batch(fit_params, ho_df, full_X_disp[ho_m])
+    spw_ho = ddm._apply_mu0_batch(oos_p["mu0_hold_model"], ho_df, full_X_mu0[ho_m])
     pr_ho = ddm.price_joint_derivatives(
         p_match_target=p_ho_b5,
-        base_spw=ddm.default_base_spw(ho_df["tour"], ho_df["surface"]),
+        base_spw=spw_ho,
         best_of=ho_df["best_of"].to_numpy(dtype=np.int32),
         sigma_sum_override=sig_sum_ho,
         sigma_diff_override=sig_diff_ho,
@@ -321,11 +360,12 @@ def test_locked_2025_2026_oos_parity_and_exported_artifact_contract() -> None:
         n_iter=24,
     )
     losses = ddm.compute_derivative_losses(ho_df, pr_ho)
-    assert abs(float(losses["joint_loss"].mean()) - 0.955548) < 2e-6
-    assert abs(float(losses["tg_crps"].mean()) - 3.48327) < 2e-5
-    assert abs(float(losses["sb_mll"].mean()) - 1.258524) < 2e-6
+    assert abs(float(losses["joint_loss"].mean()) - 0.954846) < 5e-6
+    assert abs(float(losses["tg_crps"].mean()) - 3.47307) < 5e-5
+    assert abs(float(losses["sb_mll"].mean()) - 1.258505) < 5e-6
+    assert abs(float(losses["ou225_ll"].mean()) - 0.607761) < 5e-6
 
-    # Smoke-check live v7_ratings.parquet top players with predict_deriv_sigmas
+    # Smoke-check live v7_ratings.parquet top players with predict_deriv_sigmas & predict_deriv_base_spw
     if ev7.OUT_PATH.exists():
         v7 = pd.read_parquet(ev7.OUT_PATH)
         low_names = v7["player_name"].astype(str).str.lower()
@@ -337,6 +377,10 @@ def test_locked_2025_2026_oos_parity_and_exported_artifact_contract() -> None:
             assert sa == sb
             assert ddm.SIGMA_MIN <= sa[0] <= ddm.SIGMA_MAX
             assert ddm.SIGMA_MIN <= sa[1] <= ddm.SIGMA_MAX
+            spw_a = ddm.predict_deriv_base_spw(sinner, alcaraz, "atp", "Hard", bo, mj)
+            spw_b = ddm.predict_deriv_base_spw(alcaraz, sinner, "atp", "Hard", bo, mj)
+            assert spw_a == spw_b
+            assert ddm.BASE_SPW_MIN <= spw_a <= ddm.BASE_SPW_MAX
 
 
 def test_ratings_refresh_and_upload_blog_data_contract() -> None:

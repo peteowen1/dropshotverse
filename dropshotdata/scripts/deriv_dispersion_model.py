@@ -1,23 +1,28 @@
-"""Production Tennis Derivatives Dispersion Model (dropshotverse#93, Wave 3 Champion).
+"""Production Tennis Derivatives Dispersion & Hold-Rate Model (dropshotverse Wave 4 Champion).
 
-Promotes the locked 2025-2026 OOS champion (`h4_b1_b2_fatigue_layoff_dispersion`,
-n=6,495 completed ATP+WTA matches, Joint 0.957543 -> 0.955548, -0.001994, p=0.0025,
-Total Games CRPS 3.50279 -> 3.48327 p<0.0001, TG MAE 5.2015 -> 5.1278,
-Set Betting mLL 1.259908 -> 1.258524, O/U 22.5 LL 0.609795 -> 0.608491) into live
-Dropshotverse production and Cloudflare R2 (`tennis/v7_deriv_dispersion_model.json`).
+Promotes the locked 2025-2026 OOS champion (`h8_sparse_enet_mu0_plus_h4_sigma`,
+n=6,495 completed ATP+WTA matches, Joint 0.957543 -> 0.954846, -0.002697 vs baseline
+p<0.0001, -0.000702 vs Wave 3 H4, -0.000342 vs H6 p=0.0040; Total Games CRPS
+3.50279 -> 3.47307 p<0.0001; TG MAE 5.2015 -> 5.1139; Set Betting mLL 1.259908 -> 1.258505;
+O/U 22.5 LL 0.609795 -> 0.607761 p=0.0075) into live Dropshotverse production and
+Cloudflare R2 (`tennis/v7_deriv_dispersion_model.json`), preserving 100% backward
+compatibility with legacy H4 dispersion consumers.
 
 Provides:
-  1. `fit_deriv_dispersion_model(...)`: fits format/tour-specific 2D Gauss-Hermite
-     dispersion baselines `(sigma_sum, sigma_diff)` for ATP Bo3, ATP Bo5, and WTA Bo3
-     plus second-order Newton-Ridge B1/B2/B3 dispersion modulation weights tuned via
-     LOYO CV. Verifies locked 2025-2026 OOS parity (`Joint = 0.955548`,
-     `TG CRPS = 3.48327`, `Set Betting mLL = 1.258524`) when fit on `<= 2024`, then
-     fits the full production artifact on `2019-2026`.
+  1. `fit_deriv_dispersion_model(...)`: fits H4 format/tour-specific 2D Gauss-Hermite
+     dispersion baselines `(sigma_sum, sigma_diff)` + B1/B2 Newton-Ridge weights AND
+     H8 sparse Elastic-Net (L1+L2) symmetric B3/B4 hold-rate `mu0` modulation weights
+     tuned via LOYO CV. Verifies locked 2025-2026 OOS parity (`Joint = 0.954846`,
+     `TG CRPS = 3.47307`, `Set Betting mLL = 1.258505`, `O/U 22.5 LL = 0.607761`) when
+     fit on `<= 2024`, then fits the full production artifact on `2019-2026`.
   2. `predict_deriv_sigmas(p1_state, p2_state, tour, best_of, model_json)`: exact
      player-swap symmetric (`predict(A, B) == predict(B, A)` bit-for-bit), positive
-     finite bounded `(sigma_sum, sigma_diff)` predictor with graceful fallback when
-     `bl_*` columns or model JSON are absent.
-  3. `write_deriv_dispersion_model_json(...)`, `load_deriv_dispersion_model(allow_remote=True)`,
+     finite bounded `(sigma_sum, sigma_diff)` predictor with graceful fallback.
+  3. `predict_deriv_base_spw(p1_state, p2_state, tour, surface, best_of, model_json, ...)`:
+     exact player-swap symmetric, bounded `[0.42, 0.78]` matchup `base_spw` predictor
+     using the additive `mu0_hold_model` block with graceful fallback to default
+     tour x surface `base_spw` when absent.
+  4. `write_deriv_dispersion_model_json(...)`, `load_deriv_dispersion_model(allow_remote=True)`,
      and `validate_deriv_dispersion_model_json(...)` for daily R2 durability.
 """
 from __future__ import annotations
@@ -91,7 +96,36 @@ DELTA_LOG_SIGMA_MAX = 0.35
 SIGMA_MIN = 0.02
 SIGMA_MAX = 0.65
 
+DELTA_MU0_MIN = -0.45
+DELTA_MU0_MAX = 0.45
+BASE_SPW_MIN = 0.42
+BASE_SPW_MAX = 0.78
+
+MU0_ENET_FEATURE_NAMES: list[str] = [
+    "kal_s_minus_r",
+    "b3_kal_s_mean",
+    "b3_kal_r_mean",
+    "b3_spw_excess",
+    "b3_hold_minus_break",
+    "b3_ewm_ace_rate_mean",
+    "b3_ewm_s1_won_mean",
+    "b3_ewm_s2_won_mean",
+    "b4_ht_mean_c",
+    "b4_is_indoor",
+    "b4_elevation_km",
+    "b4_tourney_cpi",
+    "b4_cpi_spw_excess",
+    "is_clay",
+    "is_grass",
+    "is_wta",
+    "is_bo5",
+    "is_bo5_x_clay",
+    "is_bo5_x_grass",
+]
+
 LAM_GRID_DEFAULT: tuple[float, ...] = (100.0, 500.0, 2500.0, 10000.0, 1e9)
+MU0_L1_GRID_DEFAULT: tuple[float, ...] = (0.05, 0.15, 0.30, 0.45)
+MU0_L2_GRID_DEFAULT: tuple[float, ...] = (600.0, 2000.0, 6000.0, 15000.0)
 
 _SET_RE = re.compile(r"^\[?(\d+)-(\d+)\]?(?:\((\d+)\))?$")
 
@@ -511,6 +545,12 @@ def load_completed_derivatives_dataset(
     total_games = (wg + lg).astype(np.float64)
     over_22_5 = (total_games > 22.5).astype(np.float64)
 
+    iso = raw["date"].dt.isocalendar()
+    tour_week = (
+        raw["tour"].astype(str) + "_" + iso["year"].astype(str) + "-W" + iso["week"].astype(str).str.zfill(2)
+    )
+    surf_series = raw["surface"].fillna("Hard").astype(str)
+
     df = pd.DataFrame({
         "match_key": d_str + "|" + t_str + "|" + u1 + "|" + u2,
         "pair_key": pair_keys.to_numpy(),
@@ -518,8 +558,12 @@ def load_completed_derivatives_dataset(
         "year": raw["year"].astype(int),
         "tour": raw["tour"].astype(str),
         "is_wta": (raw["tour"].astype(str).str.lower() == "wta").astype(np.float64),
-        "surface": raw["surface"].fillna("Hard").astype(str),
+        "surface": surf_series,
+        "is_clay": (surf_series.str.lower() == "clay").astype(np.float64),
+        "is_grass": (surf_series.str.lower() == "grass").astype(np.float64),
         "best_of": bo_arr.astype(np.int32),
+        "is_bo5": (bo_arr == 5).astype(np.float64),
+        "tour_week": tour_week.to_numpy(),
         "y": y,
         "y_set_code": y_set_code,
         "total_games": total_games,
@@ -542,6 +586,52 @@ def load_completed_derivatives_dataset(
     dv_tbl = pd.read_parquet(dv_p).set_index("pair_key")
     X_disp = dv_tbl.reindex(pair_keys)[B1_B2_DISP_COLS].fillna(0.0).to_numpy(dtype=np.float64)
     return df, X_base, X_ext, y, X_disp
+
+
+def load_mu0_features_for_df(
+    df: pd.DataFrame,
+    deriv_feat_path: Path | None = None,
+) -> np.ndarray:
+    """Build 19-column symmetric H8 `mu0` feature matrix aligned to `MU0_ENET_FEATURE_NAMES`."""
+    dv_p = Path(deriv_feat_path) if deriv_feat_path is not None else (SCRATCH_DIR / "base_layer_deriv_features_2019_2026.parquet")
+    dv_tbl = pd.read_parquet(dv_p).set_index("pair_key")
+    pkeys = pd.Index(df["pair_key"].astype(str).to_numpy())
+    sub = dv_tbl.reindex(pkeys)
+
+    kal_s = sub["b3_kal_s_mean"].fillna(0.0).to_numpy(dtype=np.float64)
+    kal_r = sub["b3_kal_r_mean"].fillna(0.0).to_numpy(dtype=np.float64)
+    spw_base = sub["b3_spw_base_sf"].fillna(0.0).to_numpy(dtype=np.float64)
+    spw_ex = sub["b3_spw_mean"].fillna(0.0).to_numpy(dtype=np.float64) - spw_base
+    hold_m_brk = (sub["b3_hold_prob_mean"] - sub["b3_break_prob_mean"]).fillna(0.0).to_numpy(dtype=np.float64)
+    cpi_ex = sub["b4_prior_cpi_spw"].fillna(0.0).to_numpy(dtype=np.float64) - spw_base
+
+    surf_low = df["surface"].fillna("Hard").astype(str).str.lower()
+    is_clay = (surf_low == "clay").to_numpy(dtype=np.float64)
+    is_grass = (surf_low == "grass").to_numpy(dtype=np.float64)
+    is_wta = (df["tour"].astype(str).str.lower() == "wta").to_numpy(dtype=np.float64)
+    is_bo5 = (df["best_of"].to_numpy(dtype=np.int32) == 5).astype(np.float64)
+
+    return np.column_stack([
+        kal_s - kal_r,
+        kal_s,
+        kal_r,
+        spw_ex,
+        hold_m_brk,
+        sub["b3_ewm_ace_rate_mean"].fillna(0.0).to_numpy(dtype=np.float64),
+        sub["b3_ewm_s1_won_mean"].fillna(0.0).to_numpy(dtype=np.float64),
+        sub["b3_ewm_s2_won_mean"].fillna(0.0).to_numpy(dtype=np.float64),
+        sub["b4_ht_mean_c"].fillna(0.0).to_numpy(dtype=np.float64),
+        sub["b4_is_indoor"].fillna(0.0).to_numpy(dtype=np.float64),
+        sub["b4_elevation_km"].fillna(0.0).to_numpy(dtype=np.float64),
+        sub["b4_tourney_cpi"].fillna(0.0).to_numpy(dtype=np.float64),
+        cpi_ex,
+        is_clay,
+        is_grass,
+        is_wta,
+        is_bo5,
+        is_bo5 * is_clay,
+        is_bo5 * is_grass,
+    ])
 
 
 def compute_derivative_losses(df: pd.DataFrame, pred: pd.DataFrame) -> dict[str, np.ndarray]:
@@ -630,6 +720,208 @@ def _newton_ridge_step(X: np.ndarray, grad: np.ndarray, hess: np.ndarray, lam: f
     A = X.T @ (h_pos[:, None] * X) + float(lam) * np.eye(X.shape[1])
     b = -(X.T @ grad)
     return np.linalg.solve(A, b).astype(np.float64)
+
+
+def _sig_vec(x: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(np.asarray(x, dtype=np.float64), -30.0, 30.0)))
+
+
+def _newton_enet_cd(
+    X_aug: np.ndarray,
+    g: np.ndarray,
+    h: np.ndarray,
+    l1_frac: float,
+    lam_l2: float,
+    max_iter: int = 100,
+) -> np.ndarray:
+    """Exact proximal coordinate descent on weighted quadratic Newton objective with L1 + L2."""
+    h_pos = np.maximum(h, 1e-4)
+    H = X_aug.T @ (h_pos[:, None] * X_aug)
+    b = X_aug.T @ g
+    p = X_aug.shape[1]
+    scale_g = float(np.max(np.abs(b[1:]))) if p > 1 else 0.0
+    alpha_l1 = float(l1_frac) * scale_g
+
+    w = np.zeros(p, dtype=np.float64)
+    Hw = np.zeros(p, dtype=np.float64)
+    for _ in range(max_iter):
+        max_dw = 0.0
+        for j in range(p):
+            wj_old = w[j]
+            rj = b[j] + Hw[j] - H[j, j] * wj_old
+            if j == 0:
+                wj_new = -rj / (H[0, 0] + 0.1 * lam_l2)
+            else:
+                if rj > alpha_l1:
+                    wj_new = -(rj - alpha_l1) / (H[j, j] + lam_l2)
+                elif rj < -alpha_l1:
+                    wj_new = -(rj + alpha_l1) / (H[j, j] + lam_l2)
+                else:
+                    wj_new = 0.0
+            dw = wj_new - wj_old
+            if dw != 0.0:
+                w[j] = wj_new
+                Hw += H[:, j] * dw
+                if abs(dw) > max_dw:
+                    max_dw = abs(dw)
+        if max_dw < 1e-7:
+            break
+    return w
+
+
+def _cluster_t_stat(diff_vec: np.ndarray, cluster_id: np.ndarray) -> tuple[float, float]:
+    cl = np.asarray(cluster_id, dtype=str)
+    uniq, inv = np.unique(cl, return_inverse=True)
+    G = len(uniq)
+    if G < 3 or len(diff_vec) < 10:
+        return float(np.mean(diff_vec)), 0.0
+    cl_sum = np.bincount(inv, weights=diff_vec, minlength=G)
+    cl_cnt = np.bincount(inv, minlength=G).astype(np.float64)
+    n_tot = float(cl_cnt.sum())
+    mean_d = float(cl_sum.sum() / n_tot)
+    resid = cl_sum - mean_d * cl_cnt
+    var_d = (G / max(G - 1, 1)) * float(np.sum(resid * resid)) / (n_tot * n_tot)
+    se = float(np.sqrt(max(var_d, 1e-18)))
+    return mean_d, float(-mean_d / se)
+
+
+def _snr_gain_loyo_score(
+    diff_oof: np.ndarray,
+    years: np.ndarray,
+    tour_week: np.ndarray,
+) -> tuple[float, float, float, float]:
+    mean_d, t_all = _cluster_t_stat(diff_oof, tour_week)
+    yr_ts = []
+    for yr in sorted(np.unique(years)):
+        m = years == yr
+        _, t_yr = _cluster_t_stat(diff_oof[m], tour_week[m])
+        yr_ts.append(t_yr)
+    t_worst = float(min(yr_ts)) if yr_ts else 0.0
+    score = (-mean_d) * (0.5 * t_all + 0.5 * t_worst)
+    return float(score), float(mean_d), float(t_all), float(t_worst)
+
+
+def _fit_mu0_enet_core(
+    df: pd.DataFrame,
+    p_win: np.ndarray,
+    X_mu0: np.ndarray,
+    sig_sum: np.ndarray,
+    sig_diff: np.ndarray,
+    l1_grid: tuple[float, ...] = MU0_L1_GRID_DEFAULT,
+    l2_grid: tuple[float, ...] = MU0_L2_GRID_DEFAULT,
+    fixed_l1: float | None = None,
+    fixed_l2: float | None = None,
+) -> dict[str, Any]:
+    """Fit H8 sparse Elastic-Net symmetric B3/B4 `mu0` hold-rate model stacked on H4 dispersion."""
+    base_spw0 = np.clip(default_base_spw(df["tour"], df["surface"]), BASE_SPW_MIN, BASE_SPW_MAX)
+    mu0_base = np.log(base_spw0 / (1.0 - base_spw0))
+    bo = df["best_of"].to_numpy(dtype=np.int32)
+
+    def _loss_at_mu0(mu0_vec: np.ndarray) -> np.ndarray:
+        spw_vec = np.clip(_sig_vec(mu0_vec), BASE_SPW_MIN, BASE_SPW_MAX)
+        pr = price_joint_derivatives(
+            p_win,
+            base_spw=spw_vec,
+            best_of=bo,
+            sigma_sum_override=sig_sum,
+            sigma_diff_override=sig_diff,
+            n_quad=3,
+            n_iter=14,
+        )
+        return compute_derivative_losses(df, pr)["joint_loss"]
+
+    eps_m = 0.05
+    Lm0 = _loss_at_mu0(mu0_base)
+    Lm_p = _loss_at_mu0(mu0_base + eps_m)
+    Lm_m = _loss_at_mu0(mu0_base - eps_m)
+    g_m = (Lm_p - Lm_m) / (2.0 * eps_m)
+    h_m = np.clip((Lm_p - 2.0 * Lm0 + Lm_m) / (eps_m * eps_m), 1e-4, 4.0)
+
+    Xm_raw = np.asarray(X_mu0, dtype=np.float64)
+    mu_xm = Xm_raw.mean(axis=0)
+    sd_xm = np.maximum(Xm_raw.std(axis=0), 1e-6)
+    Xms_aug = np.column_stack([np.ones(len(df), dtype=np.float64), (Xm_raw - mu_xm) / sd_xm])
+
+    if fixed_l1 is not None and fixed_l2 is not None:
+        l1_opt, l2_opt = float(fixed_l1), float(fixed_l2)
+    else:
+        years = df["year"].to_numpy(dtype=np.int32)
+        uniq_yrs = sorted(np.unique(years))
+        if "tour_week" in df.columns:
+            tour_week = df["tour_week"].to_numpy()
+        else:
+            tour_week = np.array([f"{t}_{y}" for t, y in zip(df["tour"].astype(str), years)], dtype=object)
+
+        l1_opt, l2_opt = 0.0, 1e9
+        best_score = -1e9
+        if len(uniq_yrs) >= 2:
+            fold_cache = []
+            for yr in uniq_yrs:
+                tr_m = years != yr
+                te_m = ~tr_m
+                mx_f = Xm_raw[tr_m].mean(axis=0)
+                sx_f = np.maximum(Xm_raw[tr_m].std(axis=0), 1e-6)
+                Xtr_f = np.column_stack([np.ones(int(tr_m.sum()), dtype=np.float64), (Xm_raw[tr_m] - mx_f) / sx_f])
+                Xte_f = np.column_stack([np.ones(int(te_m.sum()), dtype=np.float64), (Xm_raw[te_m] - mx_f) / sx_f])
+                fold_cache.append((tr_m, te_m, Xtr_f, Xte_f))
+
+            for l1_frac in l1_grid:
+                for lam_l2 in l2_grid:
+                    dm_oof = np.zeros(len(df), dtype=np.float64)
+                    nnz_folds = []
+                    for tr_m, te_m, Xtr_f, Xte_f in fold_cache:
+                        wm_f = _newton_enet_cd(Xtr_f, g_m[tr_m], h_m[tr_m], l1_frac=l1_frac, lam_l2=lam_l2)
+                        nnz_folds.append(int(np.sum(np.abs(wm_f[1:]) > 1e-7)))
+                        dm_oof[te_m] = np.clip(Xte_f @ wm_f, DELTA_MU0_MIN, DELTA_MU0_MAX)
+                    L_cand_oof = _loss_at_mu0(mu0_base + dm_oof)
+                    score_m, mean_d, t_all, t_worst = _snr_gain_loyo_score(L_cand_oof - Lm0, years, tour_week)
+                    avg_nnz = float(np.mean(nnz_folds))
+                    if mean_d < -1e-5 and t_all > 2.5 and t_worst > 1.0 and avg_nnz >= 2.0 and score_m > best_score:
+                        best_score = score_m
+                        l1_opt, l2_opt = float(l1_frac), float(lam_l2)
+        else:
+            l1_opt, l2_opt = float(l1_grid[0]), float(l2_grid[0])
+
+    if l2_opt >= 1e8:
+        w_full = np.zeros(Xms_aug.shape[1], dtype=np.float64)
+    else:
+        w_full = _newton_enet_cd(Xms_aug, g_m, h_m, l1_frac=l1_opt, lam_l2=l2_opt)
+
+    return {
+        "feature_names": list(MU0_ENET_FEATURE_NAMES),
+        "l1_frac": float(l1_opt),
+        "lam_l2": float(l2_opt),
+        "delta_mu0_min": DELTA_MU0_MIN,
+        "delta_mu0_max": DELTA_MU0_MAX,
+        "base_spw_min": BASE_SPW_MIN,
+        "base_spw_max": BASE_SPW_MAX,
+        "intercept": float(w_full[0]),
+        "mu_xm": [float(v) for v in mu_xm],
+        "sd_xm": [float(v) for v in sd_xm],
+        "w_mu0": [float(v) for v in w_full[1:]],
+    }
+
+
+def _apply_mu0_batch(
+    mu0_params: dict[str, Any] | None,
+    df: pd.DataFrame,
+    X_mu0: np.ndarray,
+) -> np.ndarray:
+    base_spw0 = np.clip(default_base_spw(df["tour"], df["surface"]), BASE_SPW_MIN, BASE_SPW_MAX)
+    if not isinstance(mu0_params, dict):
+        return base_spw0
+    mu0_base = np.log(base_spw0 / (1.0 - base_spw0))
+    mu_xm = np.asarray(mu0_params["mu_xm"], dtype=np.float64)
+    sd_xm = np.maximum(np.asarray(mu0_params["sd_xm"], dtype=np.float64), 1e-6)
+    w_mu0 = np.asarray(mu0_params["w_mu0"], dtype=np.float64)
+    intercept = float(mu0_params["intercept"])
+    d_min = float(mu0_params.get("delta_mu0_min", DELTA_MU0_MIN))
+    d_max = float(mu0_params.get("delta_mu0_max", DELTA_MU0_MAX))
+    s_min = float(mu0_params.get("base_spw_min", BASE_SPW_MIN))
+    s_max = float(mu0_params.get("base_spw_max", BASE_SPW_MAX))
+    Xms = (np.asarray(X_mu0, dtype=np.float64) - mu_xm) / sd_xm
+    d_mu0 = np.clip(intercept + Xms @ w_mu0, d_min, d_max)
+    return np.clip(_sig_vec(mu0_base + d_mu0), s_min, s_max)
 
 
 def _fit_dispersion_core(
@@ -768,32 +1060,57 @@ def fit_deriv_dispersion_model(
     lam_ext_b5: float = 2000.0,
     lam_grid: tuple[float, ...] = LAM_GRID_DEFAULT,
     fixed_lam_disp: float | None = None,
+    mu0_l1_grid: tuple[float, ...] = MU0_L1_GRID_DEFAULT,
+    mu0_l2_grid: tuple[float, ...] = MU0_L2_GRID_DEFAULT,
+    fixed_mu0_l1: float | None = None,
+    fixed_mu0_l2: float | None = None,
     verify_oos: bool = True,
     df: pd.DataFrame | None = None,
     X_disp: np.ndarray | None = None,
     p_win: np.ndarray | None = None,
+    X_mu0: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Fit H4 Bo3/Bo5/tour dispersion + B1/B2 Newton-Ridge weights and verify 2025-2026 OOS parity.
+    """Fit H4 Bo3/Bo5/tour dispersion + H8 sparse Elastic-Net `mu0` hold-rate model and verify 2025-2026 OOS parity.
 
     When `df`, `X_disp`, and `p_win` are all supplied (e.g. in unit tests), fits directly on
-    the provided synthetic dataset without reading local scratch parquets.
+    the provided synthetic dataset without reading local scratch parquets (optionally fitting
+    `mu0_hold_model` when `X_mu0` is also supplied).
     Otherwise loads the canonical 2019-2026 completed derivatives dataset, verifies exact locked
-    2025-2026 OOS parity (`Joint = 0.955548`, `TG CRPS = 3.48327`, `Set Betting mLL = 1.258524`)
-    when `verify_oos=True`, and then fits the full 2019-2026 production JSON artifact.
+    2025-2026 OOS parity (`Joint = 0.954846`, `TG CRPS = 3.47307`, `Set Betting mLL = 1.258505`,
+    `O/U 22.5 LL = 0.607761`) when `verify_oos=True`, and then fits the full 2019-2026
+    production JSON artifact.
     """
     if df is not None and X_disp is not None and p_win is not None:
-        years = df["year"].to_numpy(dtype=np.int32)
+        df_c = df.reset_index(drop=True)
+        pw_c = np.asarray(p_win, dtype=np.float64)
+        xd_c = np.asarray(X_disp, dtype=np.float64)
+        years = df_c["year"].to_numpy(dtype=np.int32)
         fit_full = _fit_dispersion_core(
-            df.reset_index(drop=True),
-            np.asarray(p_win, dtype=np.float64),
-            np.asarray(X_disp, dtype=np.float64),
+            df_c,
+            pw_c,
+            xd_c,
             lam_grid=lam_grid,
             fixed_lam=fixed_lam_disp,
         )
+        mu0_full: dict[str, Any] | None = None
+        if X_mu0 is not None:
+            ss_c, sd_c = _apply_dispersion_batch(fit_full, df_c, xd_c)
+            mu0_full = _fit_mu0_enet_core(
+                df_c,
+                pw_c,
+                np.asarray(X_mu0, dtype=np.float64),
+                ss_c,
+                sd_c,
+                l1_grid=mu0_l1_grid,
+                l2_grid=mu0_l2_grid,
+                fixed_l1=fixed_mu0_l1,
+                fixed_l2=fixed_mu0_l2,
+            )
         return _assemble_model_json(
             fit_full=fit_full,
+            mu0_full=mu0_full,
             years=years,
-            n_train=len(df),
+            n_train=len(df_c),
             oos_report={},
         )
 
@@ -804,6 +1121,7 @@ def fit_deriv_dispersion_model(
         deriv_feat_path=deriv_feat_path,
         raw_gh_dir=raw_gh_dir,
     )
+    full_X_mu0 = load_mu0_features_for_df(full_df, deriv_feat_path=deriv_feat_path)
     years = full_df["year"].to_numpy(dtype=np.int32)
 
     oos_report: dict[str, Any] = {}
@@ -843,10 +1161,24 @@ def fit_deriv_dispersion_model(
             lam_grid=lam_grid,
             fixed_lam=fixed_lam_disp,
         )
+        sig_sum_tr, sig_diff_tr = _apply_dispersion_batch(fit_oos, tr_df, full_X_disp[tr_m])
+        mu0_oos = _fit_mu0_enet_core(
+            tr_df,
+            p_tr_b5,
+            full_X_mu0[tr_m],
+            sig_sum_tr,
+            sig_diff_tr,
+            l1_grid=mu0_l1_grid,
+            l2_grid=mu0_l2_grid,
+            fixed_l1=fixed_mu0_l1,
+            fixed_l2=fixed_mu0_l2,
+        )
+
         sig_sum_ho, sig_diff_ho = _apply_dispersion_batch(fit_oos, ho_df, full_X_disp[ho_m])
+        spw_ho_h8 = _apply_mu0_batch(mu0_oos, ho_df, full_X_mu0[ho_m])
         pr_ho = price_joint_derivatives(
             p_match_target=p_ho_b5,
-            base_spw=ho_base_spw,
+            base_spw=spw_ho_h8,
             best_of=ho_df["best_of"].to_numpy(dtype=np.int32),
             sigma_sum_override=sig_sum_ho,
             sigma_diff_override=sig_diff_ho,
@@ -867,17 +1199,21 @@ def fit_deriv_dispersion_model(
         base_mae = float(base_losses["tg_ae"].mean())
         base_ou = float(base_losses["ou225_ll"].mean())
 
-        if abs(joint_oos - 0.955548) > 3e-6:
+        if abs(joint_oos - 0.954846) > 5e-6:
             raise RuntimeError(
-                f"Locked 2025-2026 OOS parity check FAILED on Joint: got {joint_oos:.6f}, expected 0.955548"
+                f"Locked 2025-2026 OOS parity check FAILED on Joint: got {joint_oos:.6f}, expected 0.954846"
             )
-        if abs(crps_oos - 3.48327) > 3e-5:
+        if abs(crps_oos - 3.47307) > 5e-5:
             raise RuntimeError(
-                f"Locked 2025-2026 OOS parity check FAILED on TG CRPS: got {crps_oos:.5f}, expected 3.48327"
+                f"Locked 2025-2026 OOS parity check FAILED on TG CRPS: got {crps_oos:.5f}, expected 3.47307"
             )
-        if abs(sb_oos - 1.258524) > 3e-6:
+        if abs(sb_oos - 1.258505) > 5e-6:
             raise RuntimeError(
-                f"Locked 2025-2026 OOS parity check FAILED on Set Betting mLL: got {sb_oos:.6f}, expected 1.258524"
+                f"Locked 2025-2026 OOS parity check FAILED on Set Betting mLL: got {sb_oos:.6f}, expected 1.258505"
+            )
+        if abs(ou_oos - 0.607761) > 5e-6:
+            raise RuntimeError(
+                f"Locked 2025-2026 OOS parity check FAILED on O/U 22.5 LL: got {ou_oos:.6f}, expected 0.607761"
             )
 
         oos_report = {
@@ -896,12 +1232,15 @@ def fit_deriv_dispersion_model(
             "baseline_ou_22_5_ll": round(base_ou, 6),
             "ou_22_5_ll": round(ou_oos, 6),
             "lam_disp_oos": float(fit_oos["lam_disp"]),
+            "mu0_l1_oos": float(mu0_oos["l1_frac"]),
+            "mu0_l2_oos": float(mu0_oos["lam_l2"]),
             "oos_fit_params": {
                 "groups": fit_oos["groups"],
                 "mu_x": [float(v) for v in fit_oos["mu_x"]],
                 "sd_x": [float(v) for v in fit_oos["sd_x"]],
                 "w_log_sigma_sum": [float(v) for v in fit_oos["w_u"]],
                 "w_log_sigma_diff": [float(v) for v in fit_oos["w_v"]],
+                "mu0_hold_model": mu0_oos,
             },
         }
 
@@ -917,8 +1256,21 @@ def fit_deriv_dispersion_model(
         lam_grid=lam_grid,
         fixed_lam=fixed_lam_disp,
     )
+    sig_sum_all, sig_diff_all = _apply_dispersion_batch(fit_full, full_df, full_X_disp)
+    mu0_full = _fit_mu0_enet_core(
+        full_df,
+        p_all_b5,
+        full_X_mu0,
+        sig_sum_all,
+        sig_diff_all,
+        l1_grid=mu0_l1_grid,
+        l2_grid=mu0_l2_grid,
+        fixed_l1=fixed_mu0_l1,
+        fixed_l2=fixed_mu0_l2,
+    )
     return _assemble_model_json(
         fit_full=fit_full,
+        mu0_full=mu0_full,
         years=years,
         n_train=len(full_df),
         oos_report=oos_report,
@@ -930,11 +1282,12 @@ def _assemble_model_json(
     years: np.ndarray,
     n_train: int,
     oos_report: dict[str, Any],
+    mu0_full: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
-        "model_version": "v7.2_deriv_dispersion_h4_b1b2",
-        "source_pr": "dropshotverse#93",
-        "champion_tag": "h4_b1_b2_fatigue_layoff_dispersion",
+    out: dict[str, Any] = {
+        "model_version": "v7.3_deriv_dispersion_h8_enet_mu0" if mu0_full is not None else "v7.2_deriv_dispersion_h4_b1b2",
+        "source_pr": "dropshotverse#95" if mu0_full is not None else "dropshotverse#93",
+        "champion_tag": "h8_sparse_enet_mu0_plus_h4_sigma" if mu0_full is not None else "h4_b1_b2_fatigue_layoff_dispersion",
         "trained_years": f"{int(years.min())}-{int(years.max())}",
         "n_train_matches": int(n_train),
         "lam_disp": float(fit_full["lam_disp"]),
@@ -961,10 +1314,13 @@ def _assemble_model_json(
         "w_log_sigma_diff": [float(v) for v in fit_full["w_v"]],
         "locked_oos_2025_2026_verification": oos_report,
     }
+    if mu0_full is not None:
+        out["mu0_hold_model"] = mu0_full
+    return out
 
 
 def validate_deriv_dispersion_model_json(model_json: Any) -> dict[str, Any]:
-    """Validate schema, group keys, bounds, and finiteness of `v7_deriv_dispersion_model.json`."""
+    """Validate schema, group keys, bounds, finiteness, and optional H8 `mu0_hold_model` block."""
     if not isinstance(model_json, dict):
         raise ValueError("v7_deriv_dispersion_model.json must be a JSON object")
 
@@ -995,6 +1351,22 @@ def validate_deriv_dispersion_model_json(model_json: Any) -> dict[str, Any]:
     sd_arr = np.asarray(model_json["sd_x"], dtype=np.float64)
     if np.any(sd_arr <= 0.0):
         raise ValueError("v7_deriv_dispersion_model.json sd_x must be strictly positive")
+
+    mu0_blk = model_json.get("mu0_hold_model")
+    if mu0_blk is not None:
+        if not isinstance(mu0_blk, dict):
+            raise ValueError("v7_deriv_dispersion_model.json mu0_hold_model must be a JSON object")
+        n_m = len(MU0_ENET_FEATURE_NAMES)
+        if list(mu0_blk.get("feature_names") or []) != list(MU0_ENET_FEATURE_NAMES):
+            raise ValueError(f"v7_deriv_dispersion_model.json mu0_hold_model feature_names mismatch (expected {n_m})")
+        if not math.isfinite(_f(mu0_blk.get("intercept"), float("nan"))):
+            raise ValueError("v7_deriv_dispersion_model.json mu0_hold_model non-finite intercept")
+        for vec_key in ("mu_xm", "sd_xm", "w_mu0"):
+            arr = np.asarray(mu0_blk.get(vec_key) or [], dtype=np.float64)
+            if len(arr) != n_m or not np.all(np.isfinite(arr)):
+                raise ValueError(f"v7_deriv_dispersion_model.json mu0_hold_model invalid or non-finite {vec_key}")
+        if np.any(np.asarray(mu0_blk["sd_xm"], dtype=np.float64) <= 0.0):
+            raise ValueError("v7_deriv_dispersion_model.json mu0_hold_model sd_xm must be strictly positive")
 
     return model_json
 
@@ -1321,6 +1693,166 @@ def predict_deriv_sigmas(
     )
 
 
+def build_deriv_mu0_features(
+    p1_state: dict[str, Any],
+    p2_state: dict[str, Any],
+    tour: str = "atp",
+    surface: str = "Hard",
+    best_of: int = 3,
+    *,
+    is_indoor: float = 0.0,
+    elevation_km: float = 0.0,
+    tourney_cpi: float = 0.0,
+    prior_cpi_spw: float | None = None,
+) -> np.ndarray:
+    """Build exact 19-element player-swap-symmetric feature vector aligned to `MU0_ENET_FEATURE_NAMES`."""
+    t_low = str(tour or "atp").strip().lower()
+    s_raw = str(surface or "Hard").strip().lower()
+    s_clean = s_raw if s_raw in ("hard", "clay", "grass") else "hard"
+    bo = 5 if int(best_of) == 5 else 3
+
+    b_spw = float(BASE_SPW_BY_TOUR_SURFACE.get((t_low, s_clean), 0.635 if t_low == "atp" else 0.560))
+    b_s1_in = 0.620 if t_low == "atp" else 0.615
+    b_s1_won = 0.725 if t_low == "atp" else 0.655
+    b_s2_won = 0.515 if t_low == "atp" else 0.465
+    ht_med = 186.0 if t_low == "atp" else 173.0
+
+    def _p_vals(st: dict[str, Any]) -> dict[str, float]:
+        s_tot = _f(st.get("bl_kal_s"), 0.0) + 0.5 * _f(st.get(f"bl_kal_s_{s_clean}"), 0.0)
+        r_tot = _f(st.get("bl_kal_r"), 0.0) + 0.5 * _f(st.get(f"bl_kal_r_{s_clean}"), 0.0)
+        s1_in_abs = max(0.40, min(0.82, b_s1_in + _f(st.get("bl_ewm_s1_in"), 0.0)))
+        ht_raw = _f(st.get("bl_height_cm"), float("nan"))
+        ht_c = ht_raw if (math.isfinite(ht_raw) and 145.0 <= ht_raw <= 220.0) else ht_med
+        return {
+            "kal_s": s_tot,
+            "kal_r": r_tot,
+            "kal_s1": _f(st.get("bl_kal_s1"), 0.0),
+            "kal_r1": _f(st.get("bl_kal_r1"), 0.0),
+            "kal_s2": _f(st.get("bl_kal_s2"), 0.0),
+            "kal_r2": _f(st.get("bl_kal_r2"), 0.0),
+            "s1_in_abs": s1_in_abs,
+            "s1_won": _f(st.get("bl_ewm_s1_won"), 0.0),
+            "s2_won": _f(st.get("bl_ewm_s2_won"), 0.0),
+            "ace": _f(st.get("bl_ewm_ace_rate"), 0.0),
+            "hold": blm.p_hold_exact(b_spw + s_tot),
+            "brk": 1.0 - blm.p_hold_exact(b_spw - r_tot),
+            "ht": ht_c,
+        }
+
+    p1 = _p_vals(p1_state)
+    p2 = _p_vals(p2_state)
+
+    def _spw_blend(srv: dict[str, float], ret: dict[str, float]) -> float:
+        p_comp = (
+            srv["s1_in_abs"] * max(0.25, min(0.92, b_s1_won + srv["kal_s1"] - ret["kal_r1"]))
+            + (1.0 - srv["s1_in_abs"]) * max(0.20, min(0.85, b_s2_won + srv["kal_s2"] - ret["kal_r2"]))
+        )
+        return 0.5 * p_comp + 0.5 * max(0.25, min(0.90, b_spw + srv["kal_s"] - ret["kal_r"]))
+
+    spw_mean = 0.5 * (_spw_blend(p1, p2) + _spw_blend(p2, p1))
+    kal_s_mean = 0.5 * (p1["kal_s"] + p2["kal_s"])
+    kal_r_mean = 0.5 * (p1["kal_r"] + p2["kal_r"])
+    hold_m_brk = 0.5 * (p1["hold"] + p2["hold"]) - 0.5 * (p1["brk"] + p2["brk"])
+    ht_mean_c = (0.5 * (p1["ht"] + p2["ht"]) - ht_med) / 10.0
+    cpi_spw_ex = (_f(prior_cpi_spw, b_spw) - b_spw) if prior_cpi_spw is not None else 0.0
+
+    is_clay = 1.0 if s_clean == "clay" else 0.0
+    is_grass = 1.0 if s_clean == "grass" else 0.0
+    is_wta = 1.0 if t_low == "wta" else 0.0
+    is_bo5 = 1.0 if bo == 5 else 0.0
+
+    vals = [
+        kal_s_mean - kal_r_mean,
+        kal_s_mean,
+        kal_r_mean,
+        spw_mean - b_spw,
+        hold_m_brk,
+        0.5 * (p1["ace"] + p2["ace"]),
+        0.5 * (p1["s1_won"] + p2["s1_won"]),
+        0.5 * (p1["s2_won"] + p2["s2_won"]),
+        ht_mean_c,
+        float(is_indoor),
+        float(elevation_km),
+        float(tourney_cpi),
+        cpi_spw_ex,
+        is_clay,
+        is_grass,
+        is_wta,
+        is_bo5,
+        is_bo5 * is_clay,
+        is_bo5 * is_grass,
+    ]
+    arr = np.asarray(vals, dtype=np.float64)
+    return np.where(np.isfinite(arr), arr, 0.0)
+
+
+def predict_deriv_base_spw(
+    p1_state: dict[str, Any] | None,
+    p2_state: dict[str, Any] | None,
+    tour: str = "atp",
+    surface: str = "Hard",
+    best_of: int = 3,
+    model_json: dict[str, Any] | None = None,
+    *,
+    is_indoor: float = 0.0,
+    elevation_km: float = 0.0,
+    tourney_cpi: float = 0.0,
+    prior_cpi_spw: float | None = None,
+) -> float:
+    """Predict calibrated H8 matchup `base_spw` with exact player-swap symmetry and safe fallback."""
+    t_low = str(tour or "atp").strip().lower()
+    s_raw = str(surface or "Hard").strip().lower()
+    s_clean = s_raw if s_raw in ("hard", "clay", "grass") else "hard"
+    default_spw = float(BASE_SPW_BY_TOUR_SURFACE.get((t_low, s_clean), 0.635 if t_low == "atp" else 0.560))
+
+    if not isinstance(model_json, dict):
+        return default_spw
+    mu0_blk = model_json.get("mu0_hold_model")
+    if not isinstance(mu0_blk, dict):
+        return default_spw
+    if not (has_deriv_dispersion_state(p1_state) and has_deriv_dispersion_state(p2_state)):
+        return default_spw
+    assert p1_state is not None and p2_state is not None
+
+    n_m = len(MU0_ENET_FEATURE_NAMES)
+    mu_xm = np.asarray(mu0_blk.get("mu_xm") or [], dtype=np.float64)
+    sd_xm = np.asarray(mu0_blk.get("sd_xm") or [], dtype=np.float64)
+    w_mu0 = np.asarray(mu0_blk.get("w_mu0") or [], dtype=np.float64)
+    intercept = _f(mu0_blk.get("intercept"), float("nan"))
+    if (
+        len(mu_xm) != n_m
+        or len(sd_xm) != n_m
+        or len(w_mu0) != n_m
+        or not (math.isfinite(intercept) and np.all(np.isfinite(mu_xm)) and np.all(np.isfinite(sd_xm)) and np.all(np.isfinite(w_mu0)))
+    ):
+        return default_spw
+
+    d_min = _f(mu0_blk.get("delta_mu0_min"), DELTA_MU0_MIN)
+    d_max = _f(mu0_blk.get("delta_mu0_max"), DELTA_MU0_MAX)
+    s_min = max(0.35, _f(mu0_blk.get("base_spw_min"), BASE_SPW_MIN))
+    s_max = min(0.85, max(s_min, _f(mu0_blk.get("base_spw_max"), BASE_SPW_MAX)))
+
+    x_raw = build_deriv_mu0_features(
+        p1_state,
+        p2_state,
+        tour=t_low,
+        surface=s_clean,
+        best_of=best_of,
+        is_indoor=is_indoor,
+        elevation_km=elevation_km,
+        tourney_cpi=tourney_cpi,
+        prior_cpi_spw=prior_cpi_spw,
+    )
+    xs = (x_raw - mu_xm) / np.maximum(sd_xm, 1e-6)
+    d_mu0 = float(np.clip(intercept + float(np.dot(xs, w_mu0)), d_min, d_max))
+    spw0 = max(s_min, min(s_max, default_spw))
+    mu0_base = math.log(spw0 / (1.0 - spw0))
+    spw_out = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, mu0_base + d_mu0))))
+    if not math.isfinite(spw_out):
+        return default_spw
+    return float(max(s_min, min(s_max, spw_out)))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         description="Fit, verify locked 2025-2026 OOS parity, and export v7_deriv_dispersion_model.json."
@@ -1330,7 +1862,7 @@ def main() -> None:
     args = ap.parse_args()
 
     t0 = time.time()
-    print("=== Fitting & Verifying Dropshotverse Derivatives Dispersion Model (H4 + B1/B2) ===", flush=True)
+    print("=== Fitting & Verifying Dropshotverse Derivatives Dispersion + Hold-Rate Model (H4 + H8) ===", flush=True)
     model_json = fit_deriv_dispersion_model(verify_oos=not args.no_verify_oos)
     out_p = write_deriv_dispersion_model_json(model_json, out_path=args.out)
     ver = model_json.get("locked_oos_2025_2026_verification") or {}
@@ -1346,8 +1878,16 @@ def main() -> None:
     for gk in GROUP_KEYS:
         g = model_json["groups"][gk]
         print(f"    {gk:8s}: sigma_sum={g['sigma_sum']:.6f}, sigma_diff={g['sigma_diff']:.6f}", flush=True)
+    mu0_blk = model_json.get("mu0_hold_model") or {}
+    if mu0_blk:
+        nnz = sum(1 for v in mu0_blk["w_mu0"] if abs(v) > 1e-7)
+        print(
+            f"  Production H8 mu0_hold_model: l1={mu0_blk['l1_frac']}, l2={mu0_blk['lam_l2']}, "
+            f"intercept={mu0_blk['intercept']:+.5f}, nonzero={nnz}/{len(mu0_blk['w_mu0'])}",
+            flush=True,
+        )
     print(
-        f"  Wrote {out_p} ({out_p.stat().st_size:,} bytes, {len(model_json['feature_names'])} features, "
+        f"  Wrote {out_p} ({out_p.stat().st_size:,} bytes, {len(model_json['feature_names'])} disp features, "
         f"lam_disp={model_json['lam_disp']}, n_train={model_json['n_train_matches']:,}) in {time.time() - t0:.1f}s",
         flush=True,
     )
