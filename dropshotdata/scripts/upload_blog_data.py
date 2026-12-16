@@ -76,9 +76,10 @@ def main() -> None:
         raise SystemExit("wrangler not found on PATH")
 
     files = [f for f in sorted(BLOG_DIR.glob("*.parquet")) if f.name not in SKIP_LEGACY_FILES]
-    bl_model_file = BLOG_DIR / "v7_base_layer_model.json"
-    if bl_model_file.exists():
-        files.append(bl_model_file)
+    for model_name in ("v7_base_layer_model.json", "v7_deriv_dispersion_model.json"):
+        model_file = BLOG_DIR / model_name
+        if model_file.exists():
+            files.append(model_file)
     if not files:
         raise SystemExit(f"No parquet files found in {BLOG_DIR} - run build_blog_data.py first")
 

@@ -173,6 +173,11 @@ jobs:
               w_ext = np.asarray(bl_mod[hk]["w_ext"], dtype=float)
               assert len(w_ext) == 64 and np.all(np.isfinite(w_ext)), f"invalid {hk}.w_ext"
           print(f"v7_base_layer_model.json verified: {bl_mod.get('model_version')} (64 features)")
+          import deriv_dispersion_model as ddm
+          with open("dropshotdata/blog/v7_deriv_dispersion_model.json", encoding="utf-8") as fh:
+              dd_mod = json.load(fh)
+          ddm.validate_deriv_dispersion_model_json(dd_mod)
+          print(f"v7_deriv_dispersion_model.json verified: {dd_mod.get('model_version')} ({len(dd_mod['feature_names'])} features)")
           EOF
 
       - uses: actions/setup-node@v7
@@ -218,6 +223,15 @@ jobs:
             done
           else
             echo "::error::v7_base_layer_model.json not produced"; exit 1
+          fi
+          if [ -f dropshotdata/blog/v7_deriv_dispersion_model.json ]; then
+            for attempt in 1 2 3; do
+              wrangler r2 object put inthegame-data/tennis/v7_deriv_dispersion_model.json --file dropshotdata/blog/v7_deriv_dispersion_model.json --content-type "application/json" --cache-control "public, max-age=300" --remote && break
+              echo "::warning::v7 deriv dispersion model upload attempt $attempt failed"; sleep $(( 2 ** attempt ))
+              [ $attempt -eq 3 ] && exit 1
+            done
+          else
+            echo "::error::v7_deriv_dispersion_model.json not produced"; exit 1
           fi
 
       - name: Verify the published copy
