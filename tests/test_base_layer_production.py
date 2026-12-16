@@ -321,3 +321,32 @@ def test_exported_r2_artifacts_contract_and_top_players() -> None:
             assert req_c in cpi.columns
         assert np.all(np.isfinite(cpi["bl_tourney_cpi"].to_numpy(dtype=float)))
         assert np.all(np.isfinite(cpi["altitude_m"].to_numpy(dtype=float)))
+
+
+def test_ensure_base_layer_model_json_refreshes_baselines_and_validates(tmp_path) -> None:
+    src_model = _synthetic_model_json(seed=123)
+    target = tmp_path / "v7_base_layer_model.json"
+    target.write_text(json.dumps(src_model), encoding="utf-8")
+
+    custom_bases = json.loads(json.dumps(blm.DEFAULT_TOUR_SURFACE_BASELINES))
+    custom_bases["atp"]["hard"]["spw"] = 0.6475
+    out = ev7.ensure_base_layer_model_json(out_path=target, sf_bases=custom_bases, allow_remote=False)
+
+    assert len(out["feature_names"]) == 64
+    assert out["tour_surface_baselines"]["atp"]["hard"]["spw"] == pytest.approx(0.6475)
+    assert "updated_at" in out
+    reloaded = json.loads(target.read_text(encoding="utf-8"))
+    assert reloaded["tour_surface_baselines"]["atp"]["hard"]["spw"] == pytest.approx(0.6475)
+
+
+def test_ratings_refresh_workflow_validates_and_uploads_all_v7_artifacts() -> None:
+    wf_txt = (REPO_ROOT / ".github" / "workflows" / "ratings-refresh.yml").read_text(encoding="utf-8")
+    for obj_key in (
+        "inthegame-data/tennis/v7_ratings.parquet",
+        "inthegame-data/tennis/v7_tourney_cpi.parquet",
+        "inthegame-data/tennis/v7_base_layer_model.json",
+    ):
+        assert obj_key in wf_txt, f"ratings-refresh.yml missing R2 upload for {obj_key}"
+    assert "BL_PLAYER_STATE_COLS" in wf_txt
+    assert "v7_tourney_cpi.parquet" in wf_txt
+    assert "v7_base_layer_model.json" in wf_txt
