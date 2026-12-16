@@ -35,6 +35,7 @@ import _common
 import age_decay_projection as adp
 import base_layer_model as blm
 import bridge_tennismylife as bridge
+import deriv_dispersion_model as ddm
 import derivative_markets_gh as dmg
 import elo_raw_ratings_for_xgb as elo_xgb
 import hierarchical_model as hm
@@ -2102,6 +2103,63 @@ def ensure_base_layer_model_json(
     return out_obj
 
 
+def ensure_deriv_dispersion_model_json(
+    out_path: Path | None = None,
+    *,
+    allow_remote: bool = True,
+) -> dict[str, Any]:
+    """Ensure `v7_deriv_dispersion_model.json` is materialized and schema-verified.
+
+    On local dev runs with training parquets, fits if absent; on fresh GHA runners without
+    local tune_scratch parquets, fetches the canonical frozen weights from R2, validates
+    all 3 tour/format dispersion groups and 16 B1/B2/B3 dispersion weights, refreshes
+    `updated_at`, and writes `out_path` ready for R2 upload.
+    """
+    target = Path(out_path) if out_path is not None else ddm.DERIV_DISP_MODEL_PATH
+    model_json: dict[str, Any] | None = None
+
+    if target.exists():
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            ddm.validate_deriv_dispersion_model_json(loaded)
+            model_json = loaded
+        except Exception:
+            model_json = None
+
+    if model_json is None and allow_remote:
+        model_json = ddm.load_deriv_dispersion_model(model_path=target, allow_remote=True)
+
+    if model_json is None:
+        wf_p = SCRATCH_DIR / "wf_v7_tennis_physics_offset_2019_2026.parquet"
+        elo_p = SCRATCH_DIR / "elo_raw_ratings_full.parquet"
+        bl_p = SCRATCH_DIR / "base_layer_causal_features_2019_2026.parquet"
+        dv_p = SCRATCH_DIR / "base_layer_deriv_features_2019_2026.parquet"
+        if wf_p.exists() and elo_p.exists() and bl_p.exists() and dv_p.exists():
+            model_json = ddm.fit_deriv_dispersion_model(
+                wf_path=wf_p,
+                elo_path=elo_p,
+                bl_feat_path=bl_p,
+                deriv_feat_path=dv_p,
+                verify_oos=True,
+            )
+
+    if not isinstance(model_json, dict):
+        raise SystemExit(
+            f"v7_deriv_dispersion_model.json could not be loaded or built at {target} "
+            "(remote R2 copy unavailable and local training parquets absent)"
+        )
+
+    out_obj = json.loads(json.dumps(model_json))
+    out_obj["updated_at"] = datetime.now(timezone.utc).isoformat()
+    try:
+        ddm.validate_deriv_dispersion_model_json(out_obj)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    ddm.write_deriv_dispersion_model_json(out_obj, out_path=target)
+    return out_obj
+
+
 def main() -> None:
     t0 = time.time()
     print("=== Building Dropshotverse v7.2 R1_L2_Offset_Lean Ratings (ATP + WTA) ===", flush=True)
@@ -2200,6 +2258,14 @@ def main() -> None:
     print(
         f"Wrote {blm.BASE_LAYER_MODEL_PATH} ({blm.BASE_LAYER_MODEL_PATH.stat().st_size:,} bytes, "
         f"{len(bl_model['feature_names'])} features)"
+    )
+    dd_model = ensure_deriv_dispersion_model_json(
+        out_path=ddm.DERIV_DISP_MODEL_PATH,
+        allow_remote=True,
+    )
+    print(
+        f"Wrote {ddm.DERIV_DISP_MODEL_PATH} ({ddm.DERIV_DISP_MODEL_PATH.stat().st_size:,} bytes, "
+        f"{len(dd_model['feature_names'])} features)"
     )
 
 
