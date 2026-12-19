@@ -300,6 +300,59 @@ SURFACE_PRIOR_VAR = {k: v * _SURF_SCALE for k, v in
                       "Carpet": 0.20, "Unknown": 0.10}.items()}
 MEASUREMENT_FLOOR_N = 1  # binomial n=0 guard
 
+# Issue #1 fix: integrate p_match over posterior epistemic variance (d1_var,
+# d2_var) plus correlated match-day form variance via 2D Gauss-Hermite
+# quadrature (tennis_physics_gh.p_match_gh_vec) instead of plugging in point
+# means sigmoid(d1_mean), sigmoid(d2_mean). No flat probability floor is used:
+# genuinely lopsided matchups with tight posterior variance still exceed 99%,
+# while uncertain/thin-history matchups naturally widen their tails.
+# Set DSV_HIER_POSTERIOR_GH=0 to reproduce the legacy plug-in p_winner_hier.
+HIER_POSTERIOR_GH = os.environ.get("DSV_HIER_POSTERIOR_GH", "1") == "1"
+HIER_SIGMA_FORM = float(os.environ.get("DSV_HIER_SIGMA_FORM", "0.22"))
+HIER_RHO_FORM = float(os.environ.get("DSV_HIER_RHO_FORM", "0.85"))
+HIER_N_QUAD = int(os.environ.get("DSV_HIER_N_QUAD", "5"))
+
+
+def p_match_posterior(
+    d1_mean,
+    d1_var,
+    d2_mean,
+    d2_var,
+    best_of,
+    *,
+    sigma_form: float | None = None,
+    rho_form: float | None = None,
+    n_quad: int | None = None,
+    deciding_tb_10=False,
+):
+    """Posterior-predictive match win probability via 2D Gauss-Hermite integration.
+
+    Accepts either scalars (returns float) or array-likes (returns float64 ndarray).
+    """
+    from tennis_physics_gh import p_match_gh_vec
+
+    sf = HIER_SIGMA_FORM if sigma_form is None else float(sigma_form)
+    rf = HIER_RHO_FORM if rho_form is None else float(rho_form)
+    nq = HIER_N_QUAD if n_quad is None else int(n_quad)
+    is_scalar = np.ndim(d1_mean) == 0 and np.ndim(d2_mean) == 0 and np.ndim(best_of) == 0
+    m1 = np.atleast_1d(np.asarray(d1_mean, dtype=np.float64))
+    v1 = np.atleast_1d(np.asarray(d1_var, dtype=np.float64))
+    m2 = np.atleast_1d(np.asarray(d2_mean, dtype=np.float64))
+    v2 = np.atleast_1d(np.asarray(d2_var, dtype=np.float64))
+    bo = np.atleast_1d(np.asarray(best_of, dtype=np.int64))
+    p_ab = p_match_gh_vec(
+        m1, v1, m2, v2, bo,
+        sigma_form=sf, rho_form=rf, n_quad=nq, deciding_tb_10=deciding_tb_10,
+    )
+    # Symmetrise over Cholesky coordinate ordering so P(A beats B) + P(B beats A) == 1.0
+    # to machine precision even when d1_var != d2_var.
+    p_ba = p_match_gh_vec(
+        m2, v2, m1, v1, bo,
+        sigma_form=sf, rho_form=rf, n_quad=nq, deciding_tb_10=deciding_tb_10,
+    )
+    res = 0.5 * (p_ab + (1.0 - p_ba))
+    return float(res[0]) if is_scalar else res
+
 
 def log(m: str) -> None:
     print(m, flush=True)
@@ -1095,7 +1148,8 @@ def run(df: pd.DataFrame) -> pd.DataFrame:
                 "date": date, "tour": row.tour, "surface": s, "best_of": row.best_of,
                 "winner_uid": w, "loser_uid": l,
                 "winner_name": row.winner_name, "loser_name": row.loser_name,
-                "p_winner_hier": p_win_match, "p1": p1, "p2": p2,
+                "p_winner_hier": p_win_match, "p_winner_hier_plugin": p_win_match,
+                "p1": p1, "p2": p2,
                 "d1_mean": e_w - f_l, "d1_var": v_e1 + v_f1,
                 "d2_mean": e_l - f_w, "d2_var": v_e2 + v_f2,
                 # Ticket 21 diagnostic: same eval row without kappa/lambda
@@ -1216,7 +1270,20 @@ def run(df: pd.DataFrame) -> pd.DataFrame:
 
     log(f"fit complete: {n:,} matches in {time.time()-t0:.0f}s, "
         f"{len(eval_rows):,} eval predictions")
-    return pd.DataFrame(eval_rows), players
+    eval_df = pd.DataFrame(eval_rows)
+    if len(eval_df):
+        d1m = eval_df["d1_mean"].to_numpy(dtype=np.float64)
+        d1v = eval_df["d1_var"].to_numpy(dtype=np.float64)
+        d2m = eval_df["d2_mean"].to_numpy(dtype=np.float64)
+        d2v = eval_df["d2_var"].to_numpy(dtype=np.float64)
+        bo = eval_df["best_of"].fillna(3).astype(np.int64).to_numpy()
+        eval_df["p_winner_hier_epistemic"] = p_match_posterior(
+            d1m, d1v, d2m, d2v, bo, sigma_form=0.0, rho_form=0.0
+        )
+        eval_df["p_winner_hier_pp"] = p_match_posterior(d1m, d1v, d2m, d2v, bo)
+        if HIER_POSTERIOR_GH:
+            eval_df["p_winner_hier"] = eval_df["p_winner_hier_pp"]
+    return eval_df, players
 
 
 if __name__ == "__main__":

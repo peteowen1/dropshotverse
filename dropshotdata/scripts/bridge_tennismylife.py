@@ -95,13 +95,31 @@ BRIDGE_COLS = [
 
 STAT_COLS = ["w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon"]
 
-# Hand-verified overrides for real name-order/hyphenation mismatches.
-# Keys are live-feed spellings (post accent-strip/lower).
+# Hand-verified overrides for real name-order/hyphenation/transliteration mismatches
+# between live feeds (TML / WTA API / Slam draws) and the frozen Sackmann archive.
+# Keys and values are live/archive spellings (post accent-strip/lower).
 MANUAL_NAME_OVERRIDES = {
     "felix auger-aliassime": "felix auger aliassime",
     "jan-lennard struff": "jan lennard struff",
     "j j wolf": "j j wolf",
+    "aleksandr shevchenko": "alexander shevchenko",
+    "abdullah shelbayh": "abedallah shelbayh",
+    "andy andrade": "andres andrade",
+    "khumoyun sultanov": "khumoun sultanov",
+    "guto miguel": "luis guto miguel",
+    "m rifki fitriadi": "fitriadi m rifqi",
+    "anastasiia sobolieva": "anastasiya soboleva",
+    "mayar sherif ahmed abdelaziz": "mayar sherif",
+    "nadiia kichenok": "nadiya kichenok",
+    "tara wuerth": "tara wurth",
+    "mariia kozyreva": "maria kozyreva",
+    "giorgia pedone": "georgia pedone",
+    "yara bartashevich": "yaroslava bartashevich",
+    "aran teixido garcia": "maria aran teixido garcia",
+    "maria herazo": "maria fernanda herazo gonzalez",
 }
+
+SYNTHETIC_ID_FLOOR = 900_000_000
 
 # A looser match is only trusted for an archive id that has played this recently.
 LOOSE_MIN_YEAR = 2022
@@ -243,12 +261,87 @@ def _dedupe_live_frames(frames: list[pd.DataFrame]) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
+def _repair_mojibake(s: str) -> str:
+    """Repair double-encoded UTF-8 sequences such as 'JoÃƒÂ£o' -> 'João' safely."""
+    out = s
+    for _ in range(3):
+        if "Ã" not in out and "Â" not in out:
+            break
+        fixed = None
+        for enc in ("cp1252", "latin-1"):
+            try:
+                cand = out.encode(enc).decode("utf-8")
+                if cand != out:
+                    fixed = cand
+                    break
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                continue
+        if fixed is None:
+            break
+        out = fixed
+    return out
+
+
 def strip_accents(s: str) -> str:
-    return "".join(c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn")
+    repaired = _repair_mojibake(str(s))
+    return "".join(c for c in unicodedata.normalize("NFD", repaired) if unicodedata.category(c) != "Mn")
 
 
 def norm(name: str) -> str:
     return strip_accents(str(name)).lower().strip()
+
+
+def is_synthetic_uid(uid: str | None) -> bool:
+    """True when `uid` is a placeholder (`tour:NEW_...`) or synthetic 9e8+ TML id."""
+    if not uid or not isinstance(uid, str):
+        return True
+    raw = uid.split(":", 1)[1] if ":" in uid else uid
+    if raw.startswith("NEW_"):
+        return True
+    if raw.isdigit():
+        return int(raw) >= SYNTHETIC_ID_FLOOR
+    return False
+
+
+def resolve_player_uid(
+    name: str,
+    tour: str,
+    name_to_id: dict[str, int] | None = None,
+    loose: dict[str, int] | None = None,
+) -> str | None:
+    """Resolve `name` to a canonical archive uid `f'{tour}:{id}'`, or None.
+
+    Uses the exact archive map (including MANUAL_NAME_OVERRIDES) first, then the
+    collision-safe `loose_keys` fallback over active players (`>= LOOSE_MIN_YEAR`).
+    """
+    if not name or not str(name).strip():
+        return None
+    n2i = build_name_to_id(tour) if name_to_id is None else name_to_id
+    l2i = build_loose_name_to_id(tour) if loose is None else loose
+    key = norm(name)
+    if key in n2i:
+        return f"{tour}:{n2i[key]}"
+    mapped = MANUAL_NAME_OVERRIDES.get(key)
+    if mapped and mapped in n2i:
+        return f"{tour}:{n2i[mapped]}"
+    hit = next((l2i[k] for k in loose_keys(name) if k in l2i), None)
+    if hit is not None:
+        return f"{tour}:{hit}"
+    return None
+
+
+def canonicalize_uid(
+    uid: str,
+    name: str | None,
+    tour: str,
+    name_to_id: dict[str, int] | None = None,
+    loose: dict[str, int] | None = None,
+) -> str:
+    """Map a synthetic/placeholder uid back to its canonical archive uid when known."""
+    if not is_synthetic_uid(uid) or not name:
+        return uid
+    resolved = resolve_player_uid(name, tour, name_to_id=name_to_id, loose=loose)
+    return resolved if resolved is not None else uid
 
 
 def _tokens(name: str) -> list[str]:

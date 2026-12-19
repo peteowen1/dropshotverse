@@ -50,6 +50,7 @@ import pandas as pd
 import _common
 DD = _common.DD
 sys.path.insert(0, str(DD / "scripts"))
+import bridge_tennismylife as bridge  # noqa: E402
 
 BASE = "https://api.wtatennis.com/tennis"
 UA = ("dropshotverse/0.1 (non-commercial research; "
@@ -185,44 +186,49 @@ def field(group_id: int, year: int) -> pd.DataFrame:
 
 
 def build_name_to_uid() -> tuple[dict[str, str], dict[str, str]]:
-    """Normalised WTA name -> our uid, from the archive itself.
+    """Normalised WTA name -> canonical uid, reusing bridge_tennismylife.
 
-    Returns two maps. The second is keyed on the name with ALL SPACES REMOVED,
-    used only as a fallback, and only where it is unambiguous.
-
-    Why a second map: the archive writes Wang Xinyu as "Xin Yu Wang" while the
-    API gives "XINYU WANG" - a space inside a romanised Chinese given name. That
-    is a systematic risk on the China swing, not a one-off.
-
-    Why NOT fuzzy matching, which is the obvious fix: the archive also contains
-    "Xiyu Wang", a DIFFERENT player (Wang Xiyu vs Wang Xinyu). A fuzzy matcher
-    would cheerfully conflate them and produce a confident forecast for the
-    wrong person. Space-stripping keeps them distinct - "xinyuwang" vs
-    "xiyuwang" - so this stays an exact match after normalisation rather than an
-    approximate one. Any space-stripped key that maps to more than one player id
-    is dropped rather than guessed.
+    Returns two maps:
+      1. Exact archive `norm(name) -> 'wta:<id>'` across main, qual_chall,
+         qual_itf, and futures archives (including MANUAL_NAME_OVERRIDES).
+      2. Collision-safe `loose_keys(name) -> 'wta:<id>'` over active players
+         (`>= LOOSE_MIN_YEAR`), handling space/hyphen splits ("Xin Yu Wang" vs
+         "XINYU WANG"), surname-first order ("Wang Xinyu"), and middle names
+         ("Gabriela Andrea Knutson" vs "Gabriela Knutson"), while dropping any
+         ambiguous key (keeping Wang Xinyu and Wang Xiyu distinct).
     """
-    m: dict[str, str] = {}
-    squashed: dict[str, set[str]] = {}
-    for year in range(2015, 2027):
-        p = DD / "raw" / "github" / "wta" / f"wta_matches_{year}.csv"
-        if not p.exists():
-            continue
-        d = pd.read_csv(p, low_memory=False,
-                        usecols=["winner_id", "winner_name", "loser_id", "loser_name"])
-        for idc, namec in (("winner_id", "winner_name"), ("loser_id", "loser_name")):
-            for i, n in zip(d[idc], d[namec]):
-                if pd.notna(i) and pd.notna(n):
-                    key = norm(n)
-                    uid = f"wta:{int(i)}"
-                    m.setdefault(key, uid)
-                    squashed.setdefault(key.replace(" ", ""), set()).add(uid)
-    unambiguous = {k: next(iter(v)) for k, v in squashed.items() if len(v) == 1}
-    dropped = len(squashed) - len(unambiguous)
-    if dropped:
-        log(f"  {dropped} space-stripped keys map to >1 player and are dropped "
-            f"rather than guessed")
-    return m, unambiguous
+    exact_int = bridge.build_name_to_id("wta")
+    loose_int = bridge.build_loose_name_to_id("wta")
+    exact = {k: f"wta:{v}" for k, v in exact_int.items()}
+    loose = {k: f"wta:{v}" for k, v in loose_int.items()}
+    return exact, loose
+
+
+def resolve_wta_name(
+    name: str,
+    name_to_uid: dict[str, str],
+    loose: dict[str, str],
+) -> str | None:
+    """Resolve one WTA player name through exact, override, then loose keys."""
+    key = bridge.norm(name)
+    if key in name_to_uid:
+        return name_to_uid[key]
+    mapped = bridge.MANUAL_NAME_OVERRIDES.get(key)
+    if mapped and mapped in name_to_uid:
+        return name_to_uid[mapped]
+    return next((loose[k] for k in bridge.loose_keys(name) if k in loose), None)
+
+
+def format_official_id(raw_id) -> str | None:
+    """Normalise a WTA API player id to a clean numeric string, or None."""
+    if raw_id is None or (isinstance(raw_id, float) and pd.isna(raw_id)):
+        return None
+    s = str(raw_id).strip()
+    if not s or s.lower() == "nan":
+        return None
+    if s.endswith(".0") and s[:-2].isdigit():
+        return s[:-2]
+    return s
 
 
 def main() -> int:
@@ -284,19 +290,18 @@ def main() -> int:
     log(f"  {len(f)} singles entrants, {(f['seed'] != '').sum()} seeded")
 
     log("\n  resolving to archive ids...")
-    name_to_uid, squashed = build_name_to_uid()
-    log(f"  name->uid map: {len(name_to_uid):,} WTA players")
-    f["uid"] = f["name"].map(lambda n: name_to_uid.get(norm(n)))
+    name_to_uid, loose_to_uid = build_name_to_uid()
+    log(f"  name->uid map: {len(name_to_uid):,} WTA players ({len(loose_to_uid):,} loose keys)")
+    f["uid"] = f["name"].map(lambda n: name_to_uid.get(bridge.norm(n)))
     exact = int(f["uid"].notna().sum())
-    # Fallback: same name with spaces removed, unambiguous only.
+    # Fallback: collision-safe loose_keys + MANUAL_NAME_OVERRIDES (same rules as bridge).
     miss = f["uid"].isna()
     if miss.any():
         f.loc[miss, "uid"] = f.loc[miss, "name"].map(
-            lambda n: squashed.get(norm(n).replace(" ", "")))
+            lambda n: resolve_wta_name(n, name_to_uid, loose_to_uid))
         gained = int(f["uid"].notna().sum()) - exact
         if gained:
-            log(f"  {exact} matched exactly, +{gained} via space-insensitive "
-                f"fallback (e.g. archive 'Xin Yu Wang' vs API 'XINYU WANG')")
+            log(f"  {exact} matched exactly, +{gained} via canonical loose/alias fallback")
     resolved = f["uid"].notna()
     cov = float(resolved.mean())
     log(f"\n  COVERAGE: {int(resolved.sum())}/{len(f)} entrants resolved "
@@ -319,7 +324,8 @@ def main() -> int:
     # `uid or fallback` (NaN is truthy) keeps it, mixing float and str in a
     # sort and crashing. Write real JSON null instead.
     payload = [dict(section=0, slot=0, seed=r.seed, country=r.country,
-                    name=r.name, uid=(r.uid if isinstance(r.uid, str) else None))
+                    name=r.name, uid=(r.uid if isinstance(r.uid, str) else None),
+                    official_id=format_official_id(r.wta_id))
                for r in f.itertuples()]
     out.write_text(json.dumps(payload, indent=1, ensure_ascii=False),
                    encoding="utf-8")

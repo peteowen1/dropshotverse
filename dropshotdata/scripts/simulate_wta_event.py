@@ -44,6 +44,7 @@ Grand Slam -> G. Anything else refuses rather than guesses.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import subprocess
@@ -195,16 +196,18 @@ def calendar_row(group_id: int, year: int) -> dict:
 
 
 def level_code(level: str, draw: int) -> str:
-    lv = (level or "").upper()
-    if "SLAM" in lv or lv == "G":
+    lv = (level or "").strip().upper()
+    if lv in ("G", "M", "PM", "P", "I", "A"):
+        return lv
+    if "SLAM" in lv:
         return "G"
-    if "1000" in lv:
+    if "1000" in lv or "MASTERS" in lv:
         return "PM" if draw >= 96 else "P"
     if "500" in lv:
         return "P"
     if "250" in lv:
         return "I"
-    raise SystemExit(f"unmapped WTA level {level!r}; add it to level_code() with an archive check")
+    raise SystemExit(f"unmapped tour level {level!r}; add it to level_code() with an archive check")
 
 
 def expected_seeds(draw: int) -> int:
@@ -227,26 +230,62 @@ def load_entrants(group_id: int, year: int, refetch: bool) -> list[dict]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def build_field(entrants: list[dict], tour: str) -> dict:
-    uids, names, seed_map = [], {}, {}
+def _clean_official_id(raw) -> str | None:
+    if raw is None or (isinstance(raw, float) and pd.isna(raw)):
+        return None
+    s = str(raw).strip()
+    if not s or s.lower() == "nan":
+        return None
+    if s.endswith(".0") and s[:-2].isdigit():
+        return s[:-2]
+    return s
+
+
+def build_field(
+    entrants: list[dict],
+    tour: str,
+    *,
+    resolve_missing: bool = False,
+) -> dict:
+    uids, names, seed_map, official_ids = [], {}, {}, {}
     synthetic = []
+    name_to_id = bridge.build_name_to_id(tour) if resolve_missing else None
+    loose = bridge.build_loose_name_to_id(tour) if resolve_missing else None
     for e in entrants:
         raw_uid = e.get("uid")
         # A non-string uid (float NaN from an old entrants file predating the
         # fetch_wta_upcoming.py fix, or any other bad value) must be treated
         # as missing, not kept - `raw_uid or fallback` alone lets NaN through
         # (it's truthy), mixing float and str and crashing the uid sort below.
-        has_real_uid = isinstance(raw_uid, str) and raw_uid
-        uid = raw_uid if has_real_uid else f"{tour}:NEW_{e['name'].replace(' ', '_')}"
-        if not has_real_uid:
+        has_real_uid = isinstance(raw_uid, str) and bool(raw_uid.strip())
+        uid = raw_uid.strip() if has_real_uid else None
+        if uid is None and resolve_missing:
+            uid = bridge.resolve_player_uid(
+                e["name"], tour, name_to_id=name_to_id, loose=loose
+            )
+        elif uid is not None and resolve_missing:
+            uid = bridge.canonicalize_uid(
+                uid, e.get("name"), tour, name_to_id=name_to_id, loose=loose
+            )
+        if not uid:
+            uid = f"{tour}:NEW_{e['name'].replace(' ', '_')}"
             synthetic.append(e["name"])
         uids.append(uid)
         names[uid] = e["name"]
+        oid = _clean_official_id(e.get("official_id") if "official_id" in e else e.get("wta_id"))
+        if oid is not None:
+            official_ids[uid] = oid
         s = str(e.get("seed", "")).strip()
         if s.isdigit():
             seed_map[uid] = int(s)
     uids = sorted(set(uids))
-    return {"field_uids": uids, "names": names, "seed_map": seed_map, "synthetic": synthetic}
+    return {
+        "field_uids": uids,
+        "names": names,
+        "seed_map": seed_map,
+        "official_ids": official_ids,
+        "synthetic": synthetic,
+    }
 
 
 # ------------------------------------------------------------------ bracket with byes
@@ -309,10 +348,13 @@ def random_bracket_with_byes(field_uids: list[str], seed_map: dict[str, int], n_
 def simulate_bracket(bracket: list[str], idx: dict[str, int], matrices: dict[str, np.ndarray],
                      weakest: int, rng: np.random.Generator) -> dict[str, str]:
     """simulate_frozen_xgb with BYE (always loses) and TBD (plays like the
-    weakest rated entrant)."""
-    reached = {u: STAGE_ORDER[0] for u in bracket if u not in (BYE, TBD)}
+    weakest rated entrant). Supports any power-of-2 bracket size (4..128) so
+    28/32/48/56/64/96/128 tour draws always terminate at 'W' (issue #43)."""
+    n_rounds = int(round(math.log2(len(bracket)))) if len(bracket) > 1 else 0
+    start_idx = max(0, (len(STAGE_ORDER) - 1) - n_rounds)
+    reached = {u: STAGE_ORDER[start_idx] for u in bracket if u not in (BYE, TBD)}
     current = list(bracket)
-    r = 0
+    r = start_idx
     while len(current) > 1:
         M = matrices[STAGE_ORDER[r]]
         nxt = []
@@ -394,7 +436,21 @@ def flatten_pairwise(matrices: dict[str, np.ndarray], field_uids: list[str],
 # ------------------------------------------------------------------ main
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--group", type=int, required=True, help="WTA tournamentGroup id, e.g. 1020 = Beijing")
+    ap.add_argument("--group", type=int, default=None, help="WTA tournamentGroup id, e.g. 1020 = Beijing")
+    ap.add_argument("--field-file", default=None,
+                    help="Optional JSON entrants list for any ATP/WTA tour event (issue #43). "
+                         "When set, --tournament-id, --tournament-name, --surface, --level, "
+                         "--draw-size, and --start-date supply the event metadata instead of --group.")
+    ap.add_argument("--tour", choices=("atp", "wta"), default="wta",
+                    help="Tour for --field-file runs (default: wta)")
+    ap.add_argument("--tournament-id", default=None, help="Tournament id for --field-file runs")
+    ap.add_argument("--tournament-name", default=None, help="Display title for --field-file runs")
+    ap.add_argument("--surface", default="Hard", help="Surface (Hard/Clay/Grass) for --field-file runs")
+    ap.add_argument("--level", default="P", help="Level code (G/M/PM/P/A/I) for --field-file runs")
+    ap.add_argument("--draw-size", type=int, default=None, help="Main-draw size for --field-file runs")
+    ap.add_argument("--start-date", default=None, help="Event start date YYYY-MM-DD for --field-file runs")
+    ap.add_argument("--best-of", type=int, default=None, choices=(3, 5),
+                    help="Best-of sets override (default: 5 for ATP Grand Slams, else 3)")
     ap.add_argument("--year", type=int, default=2026)
     ap.add_argument("--sims", type=int, default=5000)
     ap.add_argument("--no-refetch", action="store_true",
@@ -412,31 +468,65 @@ def main() -> None:
                          "nothing is forecast and only the pruning runs")
     args = ap.parse_args()
 
-    ev = calendar_row(args.group, args.year)
-    tour = "wta"
-    name = (ev.get("tournamentGroup") or {}).get("name", str(args.group)).title()
-    title = ev.get("title") or name
-    date0 = calendar_date(ev["startDate"])
+    if args.field_file is None and args.group is None:
+        raise SystemExit("pass either --group <wta_group_id> or --field-file <entrants.json>")
+
     as_of = calendar_date(args.as_of)
-    if pd.isna(date0) or pd.isna(as_of):
-        raise SystemExit(f"unparseable date: startDate {ev['startDate']!r}, --as-of {args.as_of!r}")
-    if date0 < as_of:
-        log(f"{title} started {date0.date()}, before --as-of {as_of.date()}: not forecast; "
-            f"pruning the published tables only")
-        if not args.no_merge:
-            prune_published(args, as_of)
-        return
-    surface = str(ev.get("surface") or "Hard").title()
-    draw = int(ev.get("singlesDrawSize") or 0)
-    level = level_code((ev.get("tournamentGroup") or {}).get("level", ""), draw)
+    if args.field_file is not None:
+        tour = args.tour.lower()
+        entrants = json.loads(Path(args.field_file).read_text(encoding="utf-8"))
+        if not args.tournament_id or not args.start_date:
+            raise SystemExit("--field-file requires --tournament-id and --start-date")
+        tournament_id = str(args.tournament_id)
+        title = args.tournament_name or tournament_id
+        date0 = calendar_date(args.start_date)
+        if pd.isna(date0) or pd.isna(as_of):
+            raise SystemExit(f"unparseable date: --start-date {args.start_date!r}, --as-of {args.as_of!r}")
+        if date0 < as_of:
+            log(f"{title} started {date0.date()}, before --as-of {as_of.date()}: not forecast; "
+                f"pruning the published tables only")
+            if not args.no_merge:
+                prune_published(args, as_of)
+            return
+        surface = str(args.surface or "Hard").title()
+        draw = int(args.draw_size or len(entrants))
+        level = level_code(args.level, draw)
+        seed_key = int(hashlib.sha256(f"{args.year}:{tournament_id}".encode("utf-8")).hexdigest()[:8], 16)
+        year = int(args.year)
+        meta = build_field(entrants, tour, resolve_missing=True)
+    else:
+        ev = calendar_row(args.group, args.year)
+        tour = "wta"
+        name = (ev.get("tournamentGroup") or {}).get("name", str(args.group)).title()
+        title = ev.get("title") or name
+        date0 = calendar_date(ev["startDate"])
+        if pd.isna(date0) or pd.isna(as_of):
+            raise SystemExit(f"unparseable date: startDate {ev['startDate']!r}, --as-of {args.as_of!r}")
+        if date0 < as_of:
+            log(f"{title} started {date0.date()}, before --as-of {as_of.date()}: not forecast; "
+                f"pruning the published tables only")
+            if not args.no_merge:
+                prune_published(args, as_of)
+            return
+        surface = str(ev.get("surface") or "Hard").title()
+        draw = int(ev.get("singlesDrawSize") or 0)
+        level = level_code((ev.get("tournamentGroup") or {}).get("level", ""), draw)
+        tournament_id = f"{args.year}-{args.group}"
+        seed_key = int(f"{args.year}{args.group}") % (2**32)
+        year = int(args.year)
+        entrants = load_entrants(args.group, args.year, refetch=not args.no_refetch)
+        meta = build_field(entrants, tour)
+
+    best_of = args.best_of if args.best_of is not None else (5 if (tour == "atp" and level == "G") else 3)
     n_slots = 1 << (draw - 1).bit_length() if draw else 128
     n_byes = n_slots - draw
-    tournament_id = f"{args.year}-{args.group}"
-    log(f"=== {title}: starts {date0.date()}, {surface}, draw {draw} -> {n_slots} slots, {n_byes} byes, level {level} ===")
+    log(f"=== {title} ({tour.upper()}): starts {date0.date()}, {surface}, draw {draw} -> "
+        f"{n_slots} slots, {n_byes} byes, level {level}, bo{best_of} ===")
 
-    entrants = load_entrants(args.group, args.year, refetch=not args.no_refetch)
-    meta = build_field(entrants, tour)
-    field_uids, names, seed_map = meta["field_uids"], meta["names"], meta["seed_map"]
+    field_uids = meta["field_uids"]
+    names = meta["names"]
+    seed_map = meta["seed_map"]
+    official_ids = meta.get("official_ids") or {}
     n_seeds = len(seed_map)
     n_tbd = max(0, draw - len(field_uids))
     log(f"field: {len(field_uids)} entrants of {draw}, {n_seeds} seeded, {n_tbd} slots still to be filled, "
@@ -473,6 +563,8 @@ def main() -> None:
     # leftover byes to random free slots and redraws them every simulation,
     # so no fixed uid->round mapping can describe the draw - model no byes
     # rather than naming recipients the bracket will not actually use.
+    n_rounds = int(round(math.log2(n_slots))) if n_slots > 1 else 0
+    start_idx = max(0, (len(STAGE_ORDER) - 1) - n_rounds)
     if n_byes and n_seeds >= n_byes:
         first_round = {u: (1 if seed_map.get(u, n_byes + 1) <= n_byes else 0)
                        for u in field_uids}
@@ -483,16 +575,17 @@ def main() -> None:
         if n_byes:
             log(f"  {n_seeds} seeds for {n_byes} byes: leftover byes are drawn at random "
                 f"per simulation, so fatigue is NOT modelled for them this run")
-    matrices = build_round_pred_matrices(field_uids, ptab, tour, surface, 3, level, h2h, date0,
-                                         cat_levels, models, STAGE_ORDER[:-1],
+    event_rounds = STAGE_ORDER[start_idx:-1]
+    matrices = build_round_pred_matrices(field_uids, ptab, tour, surface, best_of, level, h2h, date0,
+                                         cat_levels, models, event_rounds,
                                          first_round=first_round)
     idx = {u: k for k, u in enumerate(field_uids)}
     # TBD plays like the weakest entrant: the row with the lowest mean win prob in the first round matrix
-    first = matrices[STAGE_ORDER[0]]
+    first = matrices[event_rounds[0]]
     weakest = int(np.nanargmin(np.nanmean(first, axis=1)))
     log(f"TBD placeholders play like {names[field_uids[weakest]]} (weakest rated entrant)")
 
-    rng = np.random.default_rng(int(f"{args.year}{args.group}") % (2**32))
+    rng = np.random.default_rng(seed_key)
     counts = {u: {s: 0 for s in STAGE_ORDER} for u in field_uids}
     for _ in range(args.sims):
         bracket = random_bracket_with_byes(field_uids, seed_map, n_slots, n_byes, rng)
@@ -511,9 +604,10 @@ def main() -> None:
     total = sum(probs[u]["W"] for u in field_uids)
     if abs(total - 1.0) > 1e-6:
         problems.append(f"title probabilities sum to {total:.4f}")
+    bye_stage = STAGE_ORDER[min(start_idx + 1, len(STAGE_ORDER) - 1)]
     for u, s in seed_map.items():
-        if s <= n_byes and probs[u]["R64"] < 1.0 - 1e-9:
-            problems.append(f"seed {s} ({names[u]}) has p_r64 {probs[u]['R64']:.3f}, expected 1 (bye)")
+        if s <= n_byes and probs[u][bye_stage] < 1.0 - 1e-9:
+            problems.append(f"seed {s} ({names[u]}) has p_{bye_stage.lower()} {probs[u][bye_stage]:.3f}, expected 1 (bye)")
             break
     if seed_map:
         top = min(seed_map, key=seed_map.get)
@@ -534,9 +628,10 @@ def main() -> None:
 
     updated_at = datetime.now(timezone.utc).isoformat()
     rows = [{
-        "tournament_id": tournament_id, "tournament_name": title, "year": args.year, "tour": tour,
+        "tournament_id": tournament_id, "tournament_name": title, "year": year, "tour": tour,
         "surface": surface, "level": level, "draw_size": draw, "start_date": date0.strftime("%Y-%m-%d"),
-        "player_id": u, "player_name": names[u], "seed": float(seed_map[u]) if u in seed_map else np.nan,
+        "player_id": u, "player_name": names[u], "official_id": official_ids.get(u),
+        "seed": float(seed_map[u]) if u in seed_map else np.nan,
         "p_r64": round(probs[u]["R64"], 4), "p_r32": round(probs[u]["R32"], 4), "p_r16": round(probs[u]["R16"], 4),
         "p_qf": round(probs[u]["QF"], 4), "p_sf": round(probs[u]["SF"], 4), "p_f": round(probs[u]["F"], 4),
         "p_title": round(probs[u]["W"], 4),
@@ -570,10 +665,11 @@ def main() -> None:
     # event (not args.sims' rng, which the caller may vary) so republishing
     # the same field twice gives the same draw rather than a new random one
     # each time.
-    draw_rng = np.random.default_rng(int(f"{args.year}{args.group}9") % (2**32))
+    draw_seed = (seed_key * 10 + 9) % (2**32) if args.field_file is not None else int(f"{args.year}{args.group}9") % (2**32)
+    draw_rng = np.random.default_rng(draw_seed)
     draw_bracket = random_bracket_with_byes(field_uids, seed_map, n_slots, n_byes, draw_rng)
     draw_entry = {
-        "tournament_id": tournament_id, "name": title, "year": args.year, "tour": tour,
+        "tournament_id": tournament_id, "name": title, "year": year, "tour": tour,
         "generated_at": updated_at,
         "source": f"estimated - {source} field, seeding-consistent random bracket "
                   f"(not the real draw, which does not exist yet)",
