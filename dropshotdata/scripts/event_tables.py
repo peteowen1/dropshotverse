@@ -44,3 +44,45 @@ def prune_started(table: pd.DataFrame, as_of: pd.Timestamp) -> tuple[pd.DataFram
     keep = (dates >= as_of).to_numpy(dtype=bool)
     dropped = sorted(table.loc[~keep, "tournament_id"].unique())
     return table.loc[keep].copy(), dropped
+
+
+def field_by_tour(table: pd.DataFrame) -> dict[str, set[str]]:
+    """Return `{tour: set(player_ids)}` from a predictions table (issue #43).
+
+    Handles empty tables cleanly and normalises tour labels to lower-case.
+    """
+    out: dict[str, set[str]] = {}
+    if table is None or table.empty:
+        return out
+    if "tour" not in table.columns or "player_id" not in table.columns:
+        return out
+    sub = table[["tour", "player_id"]].dropna()
+    for tour, ids in sub.groupby(sub["tour"].astype(str).str.lower())["player_id"]:
+        clean = {str(u) for u in ids if str(u).strip()}
+        if clean:
+            out[tour] = clean
+    return out
+
+
+def official_id_map(table: pd.DataFrame) -> dict[str, str]:
+    """Return `{player_id: official_id}` for rows carrying a non-null official_id.
+
+    When a player appears in multiple events, the last non-empty value wins.
+    Missing `official_id` column or empty table returns `{}`.
+    """
+    if table is None or table.empty:
+        return {}
+    if "player_id" not in table.columns or "official_id" not in table.columns:
+        return {}
+    out: dict[str, str] = {}
+    for pid, oid in zip(table["player_id"], table["official_id"]):
+        if pd.isna(pid) or pd.isna(oid):
+            continue
+        p_str = str(pid).strip()
+        o_str = str(oid).strip()
+        if not p_str or not o_str or o_str.lower() == "nan":
+            continue
+        if o_str.endswith(".0") and o_str[:-2].isdigit():
+            o_str = o_str[:-2]
+        out[p_str] = o_str
+    return out

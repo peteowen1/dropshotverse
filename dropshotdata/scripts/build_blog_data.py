@@ -43,6 +43,7 @@ import xgboost as xgb
 
 import _common
 import bridge_tennismylife as bridge
+import event_tables as et
 import hierarchical_model as hm
 import train_best_model as tbm
 from simulate_tournament import DD, STAGE_ORDER
@@ -58,6 +59,10 @@ PREDICTIONS_JSON = SCRATCH / "us_open_2026_predictions.json"
 # carries the field as the bracket actually stood, which the locked
 # pre-tournament file above cannot (issue #45).
 LIVE_PREDICTIONS_PARQUET = BLOG_DIR / "live_predictions.parquet"
+# Published upcoming tour-event forecasts (simulate_wta_event.py). Optional:
+# ensures every main-draw player at an upcoming tour event gets a ratings row
+# and carries through official_id (issue #43).
+UPCOMING_PREDICTIONS_PARQUET = BLOG_DIR / "upcoming_predictions.parquet"
 ELO_RAW = SCRATCH / "elo_raw_ratings_full.parquet"
 REFERENCE_SURFACE = "Hard"   # most common surface tour-wide - the ratings.parquet BT context
 REFERENCE_ROUND = "R32"      # neutral round, same convention xgb_bt_rating.py's own BT extraction uses
@@ -74,34 +79,17 @@ RATINGS_POOL_SIZE = 150   # top-N by elo within the active pool - matches real A
 
 def build_active_pool(bridged_df: pd.DataFrame, tour: str, as_of: pd.Timestamp,
                       elo_path: str, top_n: int = RATINGS_POOL_SIZE,
-                      must_include: set[str] | None = None) -> list[str]:
-    """Active = at least one tour-level match in the 52 weeks before as_of -
-    same "active" spirit elo_baseline.py's own anchor-check filter uses
-    (>=15 matches in-year), loosened to a rolling window since this needs to
-    work for any as_of date, not just a fixed calendar year. Then capped to
-    the top_n by current Elo BEFORE any of the expensive per-player work
-    below (hier snapshot, BT round-robin) - ranking on the cheap raw Elo
-    lookup first, not after building the full table, is what actually saves
-    the O(n^2) cost.
+                      must_include: set[str] | None = None,
+                      include_zero_history: bool = True) -> list[str]:
+    """Active = at least one tour-level match in the 52 weeks before as_of,
+    capped to the top_n by current Elo BEFORE the O(n^2) BT round-robin.
 
-    `must_include` is the fix for a real downstream failure. The top-N cap is a
-    RATINGS PAGE decision - it exists so the table reads like ATP/WTA rankings
-    rather than trailing off into rank-300 journeymen. But the blog's draw
-    simulator also joins bt_rating from this table, and a Grand Slam draw is
-    not the top 150: the current US Open field has a MEDIAN Elo rank of 174,
-    so the cap covered only 52 of 128 players a tour. The other 76 imputed to
-    the field median, which reads a qualifier as thoroughly average - measured
-    at up to 77 points away from the real match model on a single match.
-
-    Raising the cap is the wrong lever, and this was measured before it was
-    built rather than after: cap 400 still misses 8 and nearly triples the
-    table, defeating the reason the cap exists. Unioning the draw in covers
-    127 of 128 at a table of ~225.
-
-    Players named here are admitted on ANY-level activity (qualifying and
-    challenger count), not tour-level only, because a qualifier's route into
-    the draw is exactly the history the tour-level filter throws away. Three
-    of the four ATP players the cap missed are recovered by that alone.
+    `must_include` unions in every player in the active Slam/tour-event draws
+    so the blog's draw simulator never falls back to field-median imputation.
+    When `include_zero_history` is True (issue #43), draw players with no
+    recent archive matches (debutants, qualifiers, wildcards, or `NEW_` uids)
+    are STILL admitted and rated from the default state with `n_matches = 0`,
+    matching how `simulate_wta_event.py` already rates them.
     """
     window_start = as_of - pd.Timedelta(weeks=52)
     in_window = bridged_df[(bridged_df["tour"] == tour) &
@@ -111,16 +99,11 @@ def build_active_pool(bridged_df: pd.DataFrame, tour: str, as_of: pd.Timestamp,
 
     extra: list[str] = []
     if must_include:
-        any_level = set(in_window["winner_uid"]) | set(in_window["loser_uid"])
-        # Admitted only with SOME match history in the window. A uid with none
-        # cannot be rated from this archive at all, and inventing a row for it
-        # would publish a number with nothing behind it - the caller reports
-        # those instead, so a missing player is visible rather than imputed.
-        # NOT `- active`. Most of the draw IS tour-level active; it is simply
-        # ranked below the cap (the field's median Elo rank is 174). Excluding
-        # the active ones here left them to be cut by the top_n slice anyway,
-        # which recovered 4 players instead of 70.
-        extra = sorted(set(must_include) & any_level)
+        if include_zero_history:
+            extra = sorted(set(must_include))
+        else:
+            any_level = set(in_window["winner_uid"]) | set(in_window["loser_uid"])
+            extra = sorted(set(must_include) & any_level)
 
     if len(active) <= top_n:
         return sorted(set(active) | set(extra))
@@ -152,59 +135,173 @@ def build_name_lookup(bridged_df: pd.DataFrame) -> dict[str, str]:
     return long_all.drop_duplicates(subset="uid", keep="last").set_index("uid")["name"].to_dict()
 
 
-def draw_uids_by_tour(live_path=None) -> dict[str, set[str]]:
-    """Who is actually in the tournament this table will be joined against.
+def _canonicalize_ids_from_frame(
+    df: pd.DataFrame,
+    *,
+    canonicalize: bool = True,
+) -> tuple[dict[str, set[str]], dict[str, str]]:
+    """Extract `{tour: set(uid)}` and `{uid: player_name}` from a predictions table.
 
-    Read from the same predictions JSON build_predictions_table() uses, so it
-    costs no new input and cannot drift from the field the site is showing.
+    When `canonicalize` is True, any synthetic (`9e8+` or `NEW_`) uid whose
+    `player_name` resolves to a real archive id via `bridge.canonicalize_uid`
+    is mapped to its canonical archive uid (issue #45).
+    """
+    by_tour: dict[str, set[str]] = {}
+    names: dict[str, str] = {}
+    if df is None or df.empty or "tour" not in df.columns or "player_id" not in df.columns:
+        return by_tour, names
+    has_name = "player_name" in df.columns
+    maps_cache: dict[str, tuple[dict[str, int], dict[str, int]]] = {}
+    for row in df.itertuples(index=False):
+        tour = str(getattr(row, "tour", "")).strip().lower()
+        uid = str(getattr(row, "player_id", "")).strip()
+        if not tour or not uid or uid.lower() == "nan":
+            continue
+        pname = getattr(row, "player_name", None) if has_name else None
+        if pd.isna(pname):
+            pname = None
+        if canonicalize and pname and bridge.is_synthetic_uid(uid):
+            if tour not in maps_cache:
+                maps_cache[tour] = (bridge.build_name_to_id(tour), bridge.build_loose_name_to_id(tour))
+            n2i, l2i = maps_cache[tour]
+            uid = bridge.canonicalize_uid(uid, str(pname), tour, name_to_id=n2i, loose=l2i)
+        by_tour.setdefault(tour, set()).add(uid)
+        if pname:
+            names.setdefault(uid, str(pname))
+    return by_tour, names
 
-    Then the published live projection is unioned in when it is present
-    (dropshotverse#45). The locked pre-tournament file is frozen before the
-    draw is made, so anyone who entered afterwards (Yunchaokete Bu, a late
-    replacement) is in the draw the blog shows but not in this set, never gets a
-    ratings row, and the blog simulates him at the field median. Locked ids
-    stay in the set: an id the live file has dropped or re-spelled costs
-    nothing, because build_active_pool admits only uids with match history."""
-    with open(PREDICTIONS_JSON, encoding="utf-8") as f:
-        raw = json.load(f)
-    out = {tour: set(data["probs"]) for tour, data in raw.items()}
+
+def draw_uids_by_tour(
+    live_path=None,
+    upcoming_path=None,
+    *,
+    canonicalize: bool = True,
+) -> dict[str, set[str]]:
+    """Who is actually in the tournaments this ratings table will be joined against.
+
+    Unions:
+      1. Locked pre-tournament predictions JSON (`PREDICTIONS_JSON`),
+      2. Published live projection (`live_predictions.parquet`, optional, issue #45),
+      3. Published upcoming tour-event forecasts (`upcoming_predictions.parquet`,
+         optional, issue #43).
+    """
+    out: dict[str, set[str]] = {}
+    if Path(PREDICTIONS_JSON).exists():
+        with open(PREDICTIONS_JSON, encoding="utf-8") as f:
+            raw = json.load(f)
+        for tour, data in raw.items():
+            t = str(tour).lower()
+            names_map = data.get("names") or {}
+            t_set = out.setdefault(t, set())
+            n2i = l2i = None
+            for uid in data.get("probs", {}):
+                u = str(uid)
+                if canonicalize and bridge.is_synthetic_uid(u):
+                    pname = names_map.get(u)
+                    if pname:
+                        if n2i is None:
+                            n2i = bridge.build_name_to_id(t)
+                            l2i = bridge.build_loose_name_to_id(t)
+                        u = bridge.canonicalize_uid(u, pname, t, name_to_id=n2i, loose=l2i)
+                t_set.add(u)
+
     live_path = LIVE_PREDICTIONS_PARQUET if live_path is None else live_path
     if Path(live_path).exists():
-        live = pd.read_parquet(live_path, columns=["tour", "player_id"])
-        for tour, ids in live.groupby("tour")["player_id"]:
-            new = set(ids) - out.setdefault(tour, set())
+        live_df = pd.read_parquet(live_path)
+        live_by_tour, _ = _canonicalize_ids_from_frame(live_df, canonicalize=canonicalize)
+        for tour, ids in live_by_tour.items():
+            new = ids - out.setdefault(tour, set())
             if new:
                 log(f"  [{tour}] {len(new)} player(s) in the live draw but not the locked field "
                     f"added to the ratings field")
-            out[tour] |= set(ids)
+            out[tour] |= ids
+
+    upcoming_path = UPCOMING_PREDICTIONS_PARQUET if upcoming_path is None else upcoming_path
+    if Path(upcoming_path).exists():
+        up_df = pd.read_parquet(upcoming_path)
+        up_by_tour = et.field_by_tour(up_df)
+        if canonicalize and not up_df.empty:
+            up_by_tour, _ = _canonicalize_ids_from_frame(up_df, canonicalize=True)
+        for tour, ids in up_by_tour.items():
+            new = ids - out.setdefault(tour, set())
+            if new:
+                log(f"  [{tour}] {len(new)} player(s) in upcoming tour events added to the ratings field")
+            out[tour] |= ids
     return out
 
 
+def _draw_extra_metadata(
+    live_path=None,
+    upcoming_path=None,
+    *,
+    canonicalize: bool = True,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Fallback display names and official tour IDs from live/upcoming tables."""
+    fallback_names: dict[str, str] = {}
+    official_ids: dict[str, str] = {}
+    for path in (
+        LIVE_PREDICTIONS_PARQUET if live_path is None else live_path,
+        UPCOMING_PREDICTIONS_PARQUET if upcoming_path is None else upcoming_path,
+    ):
+        p = Path(path)
+        if not p.exists():
+            continue
+        df = pd.read_parquet(p)
+        _, names_map = _canonicalize_ids_from_frame(df, canonicalize=canonicalize)
+        fallback_names.update(names_map)
+        raw_oid = et.official_id_map(df)
+        if canonicalize and raw_oid and "tour" in df.columns and "player_name" in df.columns:
+            maps_cache: dict[str, tuple[dict[str, int], dict[str, int]]] = {}
+            for row in df.itertuples(index=False):
+                pid = str(getattr(row, "player_id", "")).strip()
+                oid = raw_oid.get(pid)
+                if not oid:
+                    continue
+                tour = str(getattr(row, "tour", "")).strip().lower()
+                pname = getattr(row, "player_name", None)
+                if bridge.is_synthetic_uid(pid) and pname and not pd.isna(pname):
+                    if tour not in maps_cache:
+                        maps_cache[tour] = (bridge.build_name_to_id(tour), bridge.build_loose_name_to_id(tour))
+                    n2i, l2i = maps_cache[tour]
+                    pid = bridge.canonicalize_uid(pid, str(pname), tour, name_to_id=n2i, loose=l2i)
+                official_ids[pid] = oid
+        else:
+            official_ids.update(raw_oid)
+    return fallback_names, official_ids
+
+
+def build_match_counts(bridged_df: pd.DataFrame, as_of: pd.Timestamp) -> dict[str, int]:
+    """Total archive+bridge matches strictly before `as_of` per player uid."""
+    prior = bridged_df[bridged_df["date"] < as_of]
+    if prior.empty:
+        return {}
+    counts = pd.concat([prior["winner_uid"], prior["loser_uid"]], ignore_index=True).value_counts()
+    return {str(uid): int(cnt) for uid, cnt in counts.items()}
+
+
 def build_ratings_table(models: list, cat_levels: dict, playstyle_full: pd.DataFrame, age_table: pd.DataFrame,
-                        bridged_df: pd.DataFrame, as_of: pd.Timestamp) -> pd.DataFrame:
+                        bridged_df: pd.DataFrame, as_of: pd.Timestamp,
+                        live_path=None, upcoming_path=None) -> tuple[pd.DataFrame, dict[str, set[str]]]:
     name_lookup = build_name_lookup(bridged_df)
-    draws = draw_uids_by_tour()
+    fallback_names, official_ids = _draw_extra_metadata(live_path=live_path, upcoming_path=upcoming_path)
+    match_counts = build_match_counts(bridged_df, as_of)
+    draws = draw_uids_by_tour(live_path=live_path, upcoming_path=upcoming_path)
     rows = []
-    unrated: dict[str, list[str]] = {}
     pools: dict[str, list[str]] = {}
     for tour in ("atp", "wta"):
         log(f"  [{tour}] building active player pool...")
         draw = draws.get(tour, set())
         field_uids = build_active_pool(bridged_df, tour, as_of, str(SCRATCH / "elo_raw_ratings_full.parquet"),
-                                       must_include=draw)
+                                       must_include=draw, include_zero_history=True)
         covered = len(draw & set(field_uids))
+        zero_hist = [u for u in draw if match_counts.get(u, 0) == 0]
         log(f"  [{tour}] {len(field_uids)} players (top {RATINGS_POOL_SIZE} by elo, "
-            f"plus the current draw: {covered}/{len(draw)} of it covered)")
-        # Anyone in the draw this archive cannot rate at all. Named, because the
-        # blog imputes a missing bt_rating to the field median, which reads a
-        # qualifier as thoroughly average - the single largest source of error
-        # in its fallback path. A count alone would not say who to go and fix.
-        missing = sorted(draw - set(field_uids))
-        if missing:
-            unrated[tour] = missing
-            log(f"  [{tour}] WARNING: {len(missing)} draw player(s) have no match history in the "
-                f"52-week window and will have NO bt_rating: "
-                f"{', '.join(name_lookup.get(u, u) for u in missing)}")
+            f"plus active/upcoming draws: {covered}/{len(draw)} covered, "
+            f"{len(zero_hist)} rated from default state)")
+        if zero_hist:
+            log(f"  [{tour}] NOTE: {len(zero_hist)} draw player(s) have 0 archive matches before "
+                f"{as_of.date()} and are rated from default state (n_matches=0): "
+                f"{', '.join(name_lookup.get(u, fallback_names.get(u, u)) for u in sorted(zero_hist)[:10])}")
         if field_uids:
             pools[tour] = field_uids
 
@@ -222,17 +319,7 @@ def build_ratings_table(models: list, cat_levels: dict, playstyle_full: pd.DataF
 
     for tour, field_uids in pools.items():
         snap = snaps.get(f"{tour}:ratings", {})
-        ptab =build_player_table(field_uids, tour, as_of, REFERENCE_SURFACE, snap, playstyle_full, age_table)
-
-        # NOTE: deliberately NOT publishing per-surface Elo (ptab's "rs").
-        # Checked before shipping it (Sabalenka: rs=1340 on clay despite being
-        # a multi-Slam #1, rs=2940 on hard) - real, not a lookup bug, but the
-        # frozen elo_baseline.py config uses blend=0.0, meaning `rs` NEVER
-        # contributes to any actual prediction this project makes and has
-        # never been validated or scrutinized for anything - publishing it as
-        # a trustworthy per-surface rating would be misleading. elo_overall
-        # (the real, validated number) and bt_rating (single reference
-        # surface, no untested 3-way split) are what's actually trustworthy.
+        ptab = build_player_table(field_uids, tour, as_of, REFERENCE_SURFACE, snap, playstyle_full, age_table)
 
         best_of = 5 if tour == "atp" else 3
         log(f"  [{tour}] building BT round-robin ({len(field_uids)*(len(field_uids)-1):,} pairs)...")
@@ -248,28 +335,25 @@ def build_ratings_table(models: list, cat_levels: dict, playstyle_full: pd.DataF
         np.fill_diagonal(d, 0.0)
         bt_rating = {uid: float(np.nanmean(d[k, :])) for k, uid in enumerate(field_uids)}
 
-        # FABLE-redteam-2026-09-07 F5: `age` is published as a measurement, so a
-        # player the archive has no age row for must read as missing rather than
-        # as the 24.0 default the model is fed. The model still receives the
-        # default (see latest_age_at); only the published column changes.
-        # One pass over the age table rather than one per player (review note):
-        # age_is_defaulted asks the same question, but build_player_table has
-        # already scanned the table once per player and this would double it.
         known = set(age_table.loc[age_table["date"] < as_of, "uid"])
         defaulted = [u for u in field_uids if u not in known]
         if defaulted:
             log(f"  [{tour}] {len(defaulted)} player(s) have no age in the archive; "
                 f"publishing age as null, model still sees {AGE_DEFAULT}: "
-                f"{[name_lookup.get(u, u) for u in defaulted][:8]}")
+                f"{[name_lookup.get(u, fallback_names.get(u, u)) for u in defaulted][:8]}")
         defaulted_set = set(defaulted)
         for uid in field_uids:
             rows.append({
-                "player_id": uid, "player_name": name_lookup.get(uid, uid), "tour": tour,
+                "player_id": uid,
+                "player_name": name_lookup.get(uid, fallback_names.get(uid, uid)),
+                "tour": tour,
                 "elo_overall": round(float(ptab.loc[uid, "ro"]), 1),
                 "bt_rating": round(bt_rating[uid], 2),
                 "age": None if uid in defaulted_set else round(float(ptab.loc[uid, "age"]), 1),
+                "n_matches": int(match_counts.get(uid, 0)),
+                "official_id": official_ids.get(uid),
             })
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows), draws
 
 
 def build_predictions_table() -> pd.DataFrame:
@@ -298,7 +382,11 @@ def build_predictions_table() -> pd.DataFrame:
     return pd.DataFrame(rows).sort_values(["tour", "p_title"], ascending=[True, False])
 
 
-def check_ratings_anchors(ratings: pd.DataFrame, as_of: pd.Timestamp) -> None:
+def check_ratings_anchors(
+    ratings: pd.DataFrame,
+    as_of: pd.Timestamp,
+    required_uids: dict[str, set[str]] | None = None,
+) -> None:
     """Structural anchors, decided before looking at the numbers. A FAIL refuses
     the write: publishing a wrong ratings table is worse than keeping the last
     good one (same rule as the live sim's anchors, 2026-09-06)."""
@@ -311,6 +399,14 @@ def check_ratings_anchors(ratings: pd.DataFrame, as_of: pd.Timestamp) -> None:
         problems.append("NaN in bt_rating or elo_overall")
     if ratings["elo_overall"].max() < 2200:
         problems.append(f"max elo_overall {ratings['elo_overall'].max():.0f} < 2200: the table is not the top of the tour")
+    if required_uids:
+        for tour, req in required_uids.items():
+            if not req:
+                continue
+            present = set(ratings.loc[ratings["tour"] == tour, "player_id"])
+            missing_req = sorted(req - present)
+            if missing_req:
+                problems.append(f"{tour}: {len(missing_req)} draw player(s) missing from ratings: {missing_req[:5]}")
     # Staleness is a WARNING, not a gate: the tour-level bridge legitimately
     # brings nothing for five to seven weeks between the Finals and January,
     # and the structural anchors below catch a genuinely empty or broken run.
@@ -375,12 +471,12 @@ def main() -> None:
     age_table = load_age_table()
 
     log("\n=== building ratings.parquet ===")
-    ratings = build_ratings_table(models, cat_levels, playstyle_full, age_table, bridged_df, as_of)
+    ratings, draws = build_ratings_table(models, cat_levels, playstyle_full, age_table, bridged_df, as_of)
     # The last match date actually included, not the exclusive cutoff (F3). The
     # page shows THIS, not R2's Last-Modified.
     ratings["ratings_as_of"] = included_through.strftime("%Y-%m-%d")
     ratings["updated_at"] = updated_at
-    check_ratings_anchors(ratings, included_through)
+    check_ratings_anchors(ratings, included_through, required_uids=draws)
     ratings_path = BLOG_DIR / "ratings.parquet"
     ratings.to_parquet(ratings_path, compression="snappy")
     log(f"wrote {ratings_path} ({len(ratings):,} rows, as of {as_of.date()})")

@@ -48,6 +48,8 @@ from pathlib import Path
 
 import pandas as pd
 
+import bridge_tennismylife as bridge
+
 FEED_URL = "https://www.usopen.org/en_US/scores/feeds/2026/draws/{code}.json"
 EVENT_CODE = {"atp": "MS", "wta": "WS"}
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -59,34 +61,25 @@ N_ROUNDS = 7
 
 
 def _norm(s: str | None) -> str:
-    s = unicodedata.normalize("NFKD", str(s or ""))
-    s = "".join(c for c in s if not unicodedata.combining(c))
-    return re.sub(r"[^a-z]", "", s.lower())
+    repaired = bridge.strip_accents(str(s or ""))
+    return re.sub(r"[^a-z]", "", repaired.lower())
 
 
 def _norm_tokens(s: str | None) -> list[str]:
     """Per-word normalised tokens (same character rule as `_norm`)."""
-    s = unicodedata.normalize("NFKD", str(s or ""))
-    s = "".join(c for c in s if not unicodedata.combining(c))
-    return [t for t in re.split(r"[^a-z]+", s.lower()) if t]
+    repaired = bridge.strip_accents(str(s or ""))
+    return [t for t in re.split(r"[^a-z]+", repaired.lower()) if t]
 
 
 def _alt_keys(s: str | None) -> list[str]:
     """Looser keys tried only when the exact `_norm` key misses.
 
-    FABLE-redteam-2026-09-07 F2: the archive lists "Bu Yunchaokete" (surname
-    first) and "Gabriela Andrea Knutson" (middle name) while the US Open feed
-    sends "Yunchaokete Bu" and "Gabriela Knutson"; the letters-only `_norm`
-    key cannot reconcile either, so both were minted as NEW_ and published at
-    1500. Token-sorted key catches word-order flips; first+last catches middle
-    names. Order matters: token-sorted first (stricter), then first+last."""
-    toks = _norm_tokens(s)
-    keys = []
-    if len(toks) >= 2:
-        keys.append("".join(sorted(toks)))
-        if len(toks) > 2:
-            keys.append(toks[0] + toks[-1])
-    return keys
+    Delegates to `bridge_tennismylife.loose_keys` so live draw matching, the
+    TML bridge, and upcoming entry lists share one canonical alias rule
+    (punctuation/hyphenation, surname-first order, middle names, and Hispanic
+    double surnames).
+    """
+    return bridge.loose_keys(str(s or ""))
 
 
 def match_id(round_no: int, n: int, event: str = "1") -> str:
@@ -145,16 +138,11 @@ def fetch_draw(code: str, cache_path: str | Path | None = None,
 def build_name_to_uid(df) -> dict[str, str]:
     """Normalised-name -> uid from a prepared+bridged archive frame.
 
-    On a name collision the most RECENT appearance wins, which is the right tie
-    break here: the draw is current players, and stale homonyms from decades ago
-    would otherwise capture the name."""
-    # Vectorised 2026-09-06 (ticket 40): the row loop normalised ~2.4M names
-    # one character at a time and was 12% of a live run. Same semantics:
-    # winner column first then loser column, rows in order, most recent date
-    # wins, and on an equal date the FIRST occurrence wins (the old strict >).
-    # groupby().idxmax() returns the first row holding the group maximum in
-    # original order, which is exactly that rule. Verified identical by
-    # tune_scratch/verify_perf_live_path.py.
+    Prefers real archive uids over synthetic 9e8+ / NEW_ uids (issue #45),
+    then breaks ties by most recent appearance so active players beat retired
+    homonyms. Secondary `_ALT` keys are scoped to active years (`>= LOOSE_MIN_YEAR`)
+    when present so retired homonyms do not poison active alias resolution.
+    """
     parts = []
     for col_u, col_n in (("winner_uid", "winner_name"), ("loser_uid", "loser_name")):
         sub = df[[col_u, col_n, "date"]].dropna()
@@ -163,29 +151,40 @@ def build_name_to_uid(df) -> dict[str, str]:
     long = pd.concat(parts, ignore_index=True)
     if not len(long):
         return {}
+    long["date"] = pd.to_datetime(long["date"], errors="coerce")
     uniq = pd.Series(long["name"].unique())
     long["key"] = long["name"].map(dict(zip(uniq, uniq.map(_norm))))
-    best = long.loc[long.groupby("key", sort=False)["date"].idxmax()]
+    uniq_uids = pd.Series(long["uid"].unique())
+    is_real_map = dict(zip(uniq_uids, uniq_uids.map(lambda u: not bridge.is_synthetic_uid(str(u)))))
+    long["is_real"] = long["uid"].map(is_real_map).astype(int)
+    # Real archive uid always beats synthetic 9e8+/NEW_ uid; then latest date wins
+    # (stable mergesort preserves original winner-before-loser order on exact ties).
+    ordered = long.sort_values(
+        ["is_real", "date"], ascending=[False, False], kind="mergesort"
+    )
+    best = ordered.drop_duplicates(subset="key", keep="first")
     out = dict(zip(best["key"], best["uid"]))
-    # FABLE-redteam-2026-09-07 F2: secondary index (token-sorted, first+last)
-    # under `_ALT`, built from the same most-recent-wins rows. Exact keys keep
-    # priority because `lookup_uid` tries them first; among alt keys the most
-    # recent appearance wins, same rule as the exact index. (A two-word name's
-    # token-sorted key can equal its own exact key - keep it, that is how the
-    # feed's flipped "Yunchaokete Bu" reaches the archive's "Bu Yunchaokete".)
-    alt_rows = [(k, uid, date)
-                for name, uid, date in zip(best["name"], best["uid"], best["date"])
+    for alias_key, archive_key in bridge.MANUAL_NAME_OVERRIDES.items():
+        ak = _norm(archive_key)
+        if ak in out:
+            out[_norm(alias_key)] = out[ak]
+
+    # Secondary index (letters, token-sorted, first+last, drop-last) under `_ALT`.
+    # Scope to active players (`>= LOOSE_MIN_YEAR`) when the frame contains recent
+    # matches so a retired 1990s/2000s homonym cannot make an active alias ambiguous.
+    recent_mask = best["date"].dt.year >= bridge.LOOSE_MIN_YEAR
+    alt_pool = best.loc[recent_mask] if recent_mask.any() else best
+    alt_rows = [(k, uid, date, is_real)
+                for name, uid, date, is_real in zip(
+                    alt_pool["name"], alt_pool["uid"], alt_pool["date"], alt_pool["is_real"]
+                )
                 for k in _alt_keys(name)]
     if alt_rows:
-        alt = pd.DataFrame(alt_rows, columns=["key", "uid", "date"])
-        # An alt key that reaches more than one PLAYER is dropped, not resolved
-        # most-recent-wins. Over the real archive 269 keys are ambiguous, e.g.
-        # "ahmedomar" is both Ahmed Ben Omar and Omar Ahmed, and "adrianalopez"
-        # is both Adriana Lopez and Adriana Coltorti Lopez. Picking one would
-        # attribute a real player's whole rating history to a different real
-        # player, silently and plausibly - strictly worse than the NEW_ mint
-        # this fallback exists to avoid, because a NEW_ mint is loud and flat
-        # 1500 while a wrong match looks right. Review of 05f9232, 2026-09-07.
+        alt = pd.DataFrame(alt_rows, columns=["key", "uid", "date", "is_real"])
+        # If a key reaches both a real archive uid and a synthetic uid, keep the
+        # real archive uid(s) before checking ambiguity.
+        has_real = alt.groupby("key")["is_real"].transform("max") == 1
+        alt = alt[(~has_real) | (alt["is_real"] == 1)]
         n_keys = alt["key"].nunique()
         uid_per_key = alt.groupby("key")["uid"].nunique()
         ambiguous = set(uid_per_key.index[uid_per_key > 1])
@@ -193,7 +192,8 @@ def build_name_to_uid(df) -> dict[str, str]:
             print(f"[build_name_to_uid] dropped {len(ambiguous)} of {n_keys} alt keys that reach "
                   f"more than one player (e.g. {sorted(ambiguous)[:3]})")
             alt = alt[~alt["key"].isin(ambiguous)]
-        alt = alt.loc[alt.groupby("key", sort=False)["date"].idxmax()]
+        alt = alt.sort_values(["is_real", "date"], ascending=[False, False], kind="mergesort")
+        alt = alt.drop_duplicates(subset="key", keep="first")
         out[_ALT] = dict(zip(alt["key"], alt["uid"]))
     else:
         out[_ALT] = {}
@@ -204,11 +204,27 @@ _ALT = "__alt_keys__"   # FABLE-redteam-2026-09-07 F2: sub-dict slot in name2uid
 
 
 def lookup_uid(name2uid: dict, full: str) -> str | None:
-    """Exact normalised key first, then the looser keys (see `_alt_keys`)."""
-    uid = name2uid.get(_norm(full))
-    if uid is not None:
-        return uid
+    """Exact normalised key first (including MANUAL_NAME_OVERRIDES), then `_alt_keys`.
+
+    If an exact match only points to a synthetic (`9e8+` or `NEW_`) uid, check
+    overrides and `_alt_keys` for a real archive uid before accepting the
+    synthetic uid (issue #45).
+    """
+    exact = name2uid.get(_norm(full))
+    if exact is not None and not bridge.is_synthetic_uid(exact):
+        return exact
+    mapped = bridge.MANUAL_NAME_OVERRIDES.get(bridge.norm(full))
+    if mapped:
+        uid = name2uid.get(_norm(mapped))
+        if uid is not None and not bridge.is_synthetic_uid(uid):
+            return uid
     alt = name2uid.get(_ALT) or {}
+    for k in _alt_keys(full):
+        uid = alt.get(k)
+        if uid is not None and not bridge.is_synthetic_uid(uid):
+            return uid
+    if exact is not None:
+        return exact
     for k in _alt_keys(full):
         uid = alt.get(k)
         if uid is not None:

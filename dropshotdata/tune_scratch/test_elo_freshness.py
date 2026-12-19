@@ -144,5 +144,18 @@ check("unparseable as-of raises", prune_raises(china, "not a date"))
 check("all start dates unparseable raises",
       prune_raises(china.assign(start_date=None), AS_OF))
 
+# ---- issue #43: field_by_tour and official_id_map helpers.
+up = pd.DataFrame({
+    "tour": ["WTA", "wta", "atp"],
+    "player_id": ["wta:214544", "wta:NEW_Wildcard", "atp:206173"],
+    "official_id": ["320760", 399999.0, None],
+})
+check("field_by_tour groups player_ids by lower-cased tour",
+      et.field_by_tour(up) == {"wta": {"wta:214544", "wta:NEW_Wildcard"}, "atp": {"atp:206173"}})
+check("official_id_map strips trailing .0 and skips nulls",
+      et.official_id_map(up) == {"wta:214544": "320760", "wta:NEW_Wildcard": "399999"})
+check("field_by_tour and official_id_map handle empty tables",
+      et.field_by_tour(up.iloc[:0]) == {} and et.official_id_map(up.iloc[:0]) == {})
+
 print(f"\n{len(fails)} failure(s)")
 sys.exit(1 if fails else 0)
