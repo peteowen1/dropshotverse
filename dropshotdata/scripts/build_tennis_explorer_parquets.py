@@ -35,6 +35,7 @@ import re
 import shutil
 import subprocess
 import time
+import unicodedata
 import urllib.request
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -52,6 +53,11 @@ import bridge_tennismylife as bridge
 DEFAULT_OUT_DIR = _common.BLOG / "tennis_explorer"
 ELO_RAW_PATH = _common.SCRATCH / "elo_raw_ratings_full.parquet"
 ELO_SNAP_PATH = _common.SCRATCH / "elo_state_snapshot.parquet"
+TD_ODDS_DIR = _common.RAW / "odds"
+BF_ODDS_PATHS = (
+    Path("C:/dev/local_odds_cache/betfair/betfair_tennis_2023_2025_closing.parquet"),
+    Path("C:/dev/local_odds_cache/betfair/betfair_tennis_2026_closing.parquet"),
+)
 
 R2_BUCKET = "inthegame-data"
 R2_PREFIX = "tennis"
@@ -138,6 +144,282 @@ FULL_PRECISION_FLOAT_COLS = frozenset({
     "wp_after",
     "set_wpa_pp",
 })
+
+
+# Float columns rounded to 2 decimals for compact storage
+TWO_DEC_FLOAT_COLS = frozenset({
+    "w_mkt_odds",
+    "l_mkt_odds",
+    "fav_exp_wins",
+    "dog_exp_wins",
+    "dog_overperf",
+})
+
+
+def _strip_accents(s: str) -> str:
+    return "".join(
+        c for c in unicodedata.normalize("NFKD", str(s or ""))
+        if not unicodedata.combining(c)
+    )
+
+
+def _clean_name_tokens(s: str) -> List[str]:
+    n = _strip_accents(s).lower().strip().replace("'", "").replace("\u2019", "")
+    n = re.sub(r"[^a-z\s]", " ", n)
+    return [p for p in n.split() if p]
+
+
+def _odds_key_full(name: str) -> str:
+    """'Felix Auger-Aliassime' -> 'auger aliassime f'."""
+    parts = _clean_name_tokens(name)
+    if len(parts) < 2:
+        return " ".join(parts)
+    return f"{' '.join(parts[1:])} {parts[0][0]}"
+
+
+def _odds_key_full_last(name: str) -> str:
+    """'Tomas Martin Etcheverry' -> 'etcheverry t'."""
+    parts = _clean_name_tokens(name)
+    if len(parts) < 2:
+        return " ".join(parts)
+    return f"{parts[-1]} {parts[0][0]}"
+
+
+def _odds_key_short(name: str) -> str:
+    """'Fernandez L.A.' -> 'fernandez l' | 'Auger-Aliassime F.' -> 'auger aliassime f'."""
+    raw = _strip_accents(name).strip().replace("'", "").replace("\u2019", "")
+    toks = [t for t in re.split(r"[\s\-]+", raw) if t]
+    if len(toks) < 2:
+        return " ".join(_clean_name_tokens(raw))
+    init_idx = len(toks)
+    for i in range(len(toks) - 1, 0, -1):
+        t = toks[i]
+        alpha = re.sub(r"[^A-Za-z]", "", t)
+        if "." in t or len(alpha) == 1:
+            init_idx = i
+        else:
+            break
+    if init_idx == len(toks):
+        init_idx = len(toks) - 1
+    sur_toks = [re.sub(r"[^a-z]", "", t.lower()) for t in toks[:init_idx]]
+    sur = " ".join(t for t in sur_toks if t)
+    first_init = re.sub(r"[^a-z]", "", toks[init_idx].lower())
+    init_ch = first_init[0] if first_init else ""
+    return f"{sur} {init_ch}".strip()
+
+
+def _odds_key_short_last(name: str) -> str:
+    k = _odds_key_short(name)
+    parts = k.split()
+    if len(parts) < 2:
+        return k
+    return f"{parts[-2]} {parts[-1]}"
+
+
+def _devig_power(o_w: np.ndarray, o_l: np.ndarray) -> np.ndarray:
+    """Power-method de-vigging (Clarke, Kovalchik & Ingram 2017): solve (1/o_w)^k + (1/o_l)^k = 1."""
+    pw = np.full(len(o_w), np.nan, dtype=np.float64)
+    raw_w = 1.0 / o_w
+    raw_l = 1.0 / o_l
+    for i in range(len(o_w)):
+        a, b = float(raw_w[i]), float(raw_l[i])
+        if not (np.isfinite(a) and np.isfinite(b)) or a <= 0.0 or b <= 0.0:
+            continue
+        lo, hi = 0.5, 2.0
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            if (a ** mid) + (b ** mid) > 1.0:
+                lo = mid
+            else:
+                hi = mid
+        k = 0.5 * (lo + hi)
+        pw[i] = min(1.0 - 1e-6, max(1e-6, a ** k))
+    return pw
+
+
+def join_historical_market_odds(matches_df: pd.DataFrame) -> Tuple[pd.DataFrame, dict]:
+    """Join real pre-match closing market odds onto 2024-2026 matches.
+
+    Priority order: Pinnacle (tennis-data PSW/PSL) -> Betfair Exchange closing ->
+    tennis-data Consensus Avg -> Bet365. Unmatched rows get 0.0 / '' (zero NaN/Inf).
+    """
+    t0 = time.time()
+    m = matches_df[["match_id", "match_date", "season", "tour", "winner_name", "loser_name"]].copy()
+    m["date_dt"] = pd.to_datetime(m["match_date"], errors="coerce")
+    m["tour_l"] = m["tour"].astype(str).str.lower()
+    m["kw1"] = m["winner_name"].map(_odds_key_full)
+    m["kl1"] = m["loser_name"].map(_odds_key_full)
+    m["kw2"] = m["winner_name"].map(_odds_key_full_last)
+    m["kl2"] = m["loser_name"].map(_odds_key_full_last)
+
+    # 1. Load tennis-data.co.uk workbooks (2024-2026 ATP & WTA)
+    td_frames: List[pd.DataFrame] = []
+    for tour in ("atp", "wta"):
+        for yr in TARGET_SEASONS:
+            fpath = TD_ODDS_DIR / tour / f"{yr}.xlsx"
+            if not fpath.exists():
+                continue
+            df_o = pd.read_excel(fpath)
+            df_o.columns = [str(c).strip() for c in df_o.columns]
+            df_o["tour"] = tour
+            td_frames.append(df_o)
+
+    if td_frames:
+        td = pd.concat(td_frames, ignore_index=True)
+        td = td.dropna(subset=["Winner", "Loser", "Date"]).copy()
+        td["date_o"] = pd.to_datetime(td["Date"], errors="coerce")
+        td = td.dropna(subset=["date_o"]).copy()
+        for col in ("PSW", "PSL", "AvgW", "AvgL", "B365W", "B365L"):
+            if col not in td.columns:
+                td[col] = np.nan
+            td[col] = pd.to_numeric(td[col], errors="coerce")
+        has_ps = (td["PSW"] > 1.0) & (td["PSL"] > 1.0) & (td["PSW"] <= 200.0) & (td["PSL"] <= 200.0)
+        has_avg = (td["AvgW"] > 1.0) & (td["AvgL"] > 1.0) & (td["AvgW"] <= 200.0) & (td["AvgL"] <= 200.0)
+        has_b365 = (td["B365W"] > 1.0) & (td["B365L"] > 1.0) & (td["B365W"] <= 200.0) & (td["B365L"] <= 200.0)
+        td["td_w"] = np.where(has_ps, td["PSW"], np.where(has_avg, td["AvgW"], np.where(has_b365, td["B365W"], np.nan)))
+        td["td_l"] = np.where(has_ps, td["PSL"], np.where(has_avg, td["AvgL"], np.where(has_b365, td["B365L"], np.nan)))
+        td["td_src"] = np.where(has_ps, "Pinnacle", np.where(has_avg, "Avg", np.where(has_b365, "B365", "")))
+        td = td[td["td_w"].notna() & td["td_l"].notna()].copy()
+        td["kw1"] = td["Winner"].map(_odds_key_short)
+        td["kl1"] = td["Loser"].map(_odds_key_short)
+        td["kw2"] = td["Winner"].map(_odds_key_short_last)
+        td["kl2"] = td["Loser"].map(_odds_key_short_last)
+
+        j1 = m[["match_id", "tour_l", "date_dt", "kw1", "kl1"]].merge(
+            td[["tour", "date_o", "kw1", "kl1", "td_w", "td_l", "td_src"]],
+            left_on=["tour_l", "kw1", "kl1"], right_on=["tour", "kw1", "kl1"], how="inner",
+        )
+        j1["gap"] = (j1["date_o"] - j1["date_dt"]).dt.days
+        j1 = j1[(j1["gap"] >= -3) & (j1["gap"] <= 21)].copy()
+        j1["abs_gap"] = j1["gap"].abs()
+        j1 = j1.sort_values("abs_gap").drop_duplicates(subset=["match_id"], keep="first")
+
+        rem = m[~m["match_id"].isin(j1["match_id"])]
+        j2 = rem[["match_id", "tour_l", "date_dt", "kw2", "kl2"]].merge(
+            td[["tour", "date_o", "kw2", "kl2", "td_w", "td_l", "td_src"]],
+            left_on=["tour_l", "kw2", "kl2"], right_on=["tour", "kw2", "kl2"], how="inner",
+        )
+        j2["gap"] = (j2["date_o"] - j2["date_dt"]).dt.days
+        j2 = j2[(j2["gap"] >= -3) & (j2["gap"] <= 21)].copy()
+        j2["abs_gap"] = j2["gap"].abs()
+        j2 = j2.sort_values("abs_gap").drop_duplicates(subset=["match_id"], keep="first")
+        j_td = pd.concat(
+            [j1[["match_id", "td_w", "td_l", "td_src"]], j2[["match_id", "td_w", "td_l", "td_src"]]],
+            ignore_index=True,
+        )
+    else:
+        j_td = pd.DataFrame(columns=["match_id", "td_w", "td_l", "td_src"])
+
+    # 2. Load Betfair Exchange closing odds cache (2023-2026) when available locally
+    bf_frames: List[pd.DataFrame] = []
+    for bf_path in BF_ODDS_PATHS:
+        if bf_path.exists():
+            bf_frames.append(pd.read_parquet(bf_path))
+
+    if bf_frames:
+        bf = pd.concat(bf_frames, ignore_index=True)
+        mo = bf[
+            (bf["market_type"] == "MATCH_ODDS")
+            & bf["closing_fair_p"].notna()
+            & (bf["closing_ltp"] > 1.0)
+            & (bf["closing_ltp"] <= 200.0)
+            & (bf["overround"].between(0.95, 1.15))
+        ].copy()
+        mo["bf_date"] = pd.to_datetime(mo["open_date"].astype(str).str.slice(0, 10), errors="coerce")
+        mo = mo[mo["bf_date"] >= "2023-12-25"].copy()
+        cnt = mo.groupby("market_id").size()
+        mo = mo[mo["market_id"].isin(cnt[cnt == 2].index)].copy()
+        mo["k1"] = mo["runner_name"].map(_odds_key_full)
+        mo["k2"] = mo["runner_name"].map(_odds_key_full_last)
+        g = mo.sort_values(["market_id", "runner_id"]).groupby("market_id")
+        r0 = g.nth(0).reset_index()
+        r1 = g.nth(1).reset_index()
+        m_bf = pd.DataFrame({
+            "bf_date": r0["bf_date"],
+            "kw1": r0["k1"], "kl1": r1["k1"], "kw2": r0["k2"], "kl2": r1["k2"],
+            "bf_w": r0["closing_ltp"].values, "bf_l": r1["closing_ltp"].values,
+            "bf_pw": r0["closing_fair_p"].values, "bf_pl": r1["closing_fair_p"].values,
+            "s_w": r0["status"].values, "s_l": r1["status"].values,
+        })
+        bf_both = pd.concat([
+            m_bf,
+            m_bf.rename(columns={
+                "kw1": "kl1", "kl1": "kw1", "kw2": "kl2", "kl2": "kw2",
+                "bf_w": "bf_l", "bf_l": "bf_w", "bf_pw": "bf_pl", "bf_pl": "bf_pw",
+                "s_w": "s_l", "s_l": "s_w",
+            }),
+        ], ignore_index=True)
+        bf_both = bf_both[(bf_both["s_w"] == "WINNER") & (bf_both["s_l"] == "LOSER")].copy()
+
+        jb1 = m[["match_id", "date_dt", "kw1", "kl1"]].merge(
+            bf_both[["bf_date", "kw1", "kl1", "bf_w", "bf_l", "bf_pw"]],
+            on=["kw1", "kl1"], how="inner",
+        )
+        jb1["gap"] = (jb1["bf_date"] - jb1["date_dt"]).dt.days
+        jb1 = jb1[(jb1["gap"] >= -3) & (jb1["gap"] <= 21)].copy()
+        jb1["abs_gap"] = jb1["gap"].abs()
+        jb1 = jb1.sort_values("abs_gap").drop_duplicates(subset=["match_id"], keep="first")
+
+        rem_b = m[~m["match_id"].isin(jb1["match_id"])]
+        jb2 = rem_b[["match_id", "date_dt", "kw2", "kl2"]].merge(
+            bf_both[["bf_date", "kw2", "kl2", "bf_w", "bf_l", "bf_pw"]],
+            on=["kw2", "kl2"], how="inner",
+        )
+        jb2["gap"] = (jb2["bf_date"] - jb2["date_dt"]).dt.days
+        jb2 = jb2[(jb2["gap"] >= -3) & (jb2["gap"] <= 21)].copy()
+        jb2["abs_gap"] = jb2["gap"].abs()
+        jb2 = jb2.sort_values("abs_gap").drop_duplicates(subset=["match_id"], keep="first")
+        j_bf = pd.concat(
+            [jb1[["match_id", "bf_w", "bf_l", "bf_pw"]], jb2[["match_id", "bf_w", "bf_l", "bf_pw"]]],
+            ignore_index=True,
+        )
+    else:
+        j_bf = pd.DataFrame(columns=["match_id", "bf_w", "bf_l", "bf_pw"])
+
+    # 3. Combine with priority: Pinnacle -> Betfair -> tennis-data Avg -> Bet365
+    comb = m[["match_id", "season", "tour"]].merge(j_td, on="match_id", how="left").merge(j_bf, on="match_id", how="left")
+    has_ps_td = comb["td_src"] == "Pinnacle"
+    has_bf = comb["bf_w"].notna() & comb["bf_l"].notna()
+    has_td = comb["td_w"].notna() & comb["td_l"].notna()
+
+    w_odds = np.where(has_ps_td, comb["td_w"], np.where(has_bf, comb["bf_w"], np.where(has_td, comb["td_w"], np.nan)))
+    l_odds = np.where(has_ps_td, comb["td_l"], np.where(has_bf, comb["bf_l"], np.where(has_td, comb["td_l"], np.nan)))
+    mkt_src = np.where(has_ps_td, "Pinnacle", np.where(has_bf, "Betfair", np.where(has_td, comb["td_src"].fillna(""), "")))
+
+    valid = np.isfinite(w_odds) & np.isfinite(l_odds) & (w_odds > 1.0) & (l_odds > 1.0)
+    mkt_wp = np.zeros(len(comb), dtype=np.float64)
+    mkt_wp[valid] = _devig_power(w_odds[valid], l_odds[valid])
+    use_bf = (~has_ps_td) & has_bf & valid
+    mkt_wp[use_bf] = np.clip(comb.loc[use_bf, "bf_pw"].to_numpy(dtype=np.float64), 1e-6, 1.0 - 1e-6)
+
+    out = pd.DataFrame({
+        "match_id": comb["match_id"].values,
+        "w_mkt_odds": np.where(valid, w_odds, 0.0).astype(np.float64),
+        "l_mkt_odds": np.where(valid, l_odds, 0.0).astype(np.float64),
+        "mkt_wp_w": np.where(valid, mkt_wp, 0.0).astype(np.float64),
+        "mkt_src": np.where(valid, mkt_src, ""),
+    })
+
+    cov_by_season = {}
+    for yr in TARGET_SEASONS:
+        s_mask = comb["season"] == yr
+        n_s = int(s_mask.sum())
+        n_v = int((s_mask & valid).sum())
+        cov_by_season[str(yr)] = {"matched": n_v, "total": n_s, "pct": round(100.0 * n_v / max(n_s, 1), 2)}
+
+    src_counts = pd.Series(out.loc[valid, "mkt_src"]).value_counts().to_dict()
+    stats = {
+        "matched": int(valid.sum()),
+        "total": int(len(comb)),
+        "coverage_pct": round(100.0 * float(valid.mean()), 2),
+        "by_source": {str(k): int(v) for k, v in src_counts.items()},
+        "by_season": cov_by_season,
+    }
+    print(
+        f"      Historical market closing odds joined: {stats['matched']:,}/{stats['total']:,} "
+        f"({stats['coverage_pct']:.2f}%) in {time.time() - t0:.2f}s | sources={stats['by_source']}"
+    )
+    return out, stats
 
 
 def _norm_tourney_name(name: str) -> str:
@@ -408,6 +690,8 @@ def write_browser_safe_parquet(df: pd.DataFrame, path: Path) -> Tuple[int, int]:
                 raise ValueError(f"Non-finite values ({bad}) detected in {path.name}.{col}")
             if col in FULL_PRECISION_FLOAT_COLS:
                 arr = pa.array(vals.astype(np.float32), type=pa.float32())
+            elif col in TWO_DEC_FLOAT_COLS:
+                arr = pa.array(np.round(vals, 2).astype(np.float32), type=pa.float32())
             elif col.endswith("_elo") or col.endswith("_pct"):
                 arr = pa.array(np.round(vals, 1).astype(np.float32), type=pa.float32())
             elif col.endswith("_pp"):
@@ -843,6 +1127,14 @@ def main() -> None:
         .reset_index(drop=True)
     )
 
+    # Join real historical pre-match closing market odds (Pinnacle -> Betfair -> Consensus Avg -> Bet365)
+    odds_df, odds_stats = join_historical_market_odds(t_matches)
+    t_matches = t_matches.merge(odds_df, on="match_id", how="left")
+    t_matches["w_mkt_odds"] = t_matches["w_mkt_odds"].fillna(0.0).astype(np.float64)
+    t_matches["l_mkt_odds"] = t_matches["l_mkt_odds"].fillna(0.0).astype(np.float64)
+    t_matches["mkt_wp_w"] = t_matches["mkt_wp_w"].fillna(0.0).astype(np.float64)
+    t_matches["mkt_src"] = t_matches["mkt_src"].fillna("").astype(str)
+
     for ic in ["season", "best_of", "sets_w", "sets_l", "total_games", "n_tiebreaks", "winner_aces", "loser_aces", "minutes"]:
         t_matches[ic] = t_matches[ic].astype(np.int32)
     for ic in ["season", "best_of", "set_num", "games_w", "games_l", "sets_w_before", "sets_l_before"]:
@@ -855,6 +1147,14 @@ def main() -> None:
         snap_df = pd.read_parquet(snap_path, columns=["uid", "elo_state_overall"])
         snap_elo_map = dict(zip(snap_df["uid"].astype(str), snap_df["elo_state_overall"].astype(float)))
 
+    # Best available pre-match win probability for Fav (>=50%) vs Underdog (<50%) splits:
+    # Real closing market de-vigged WP where available (>92% of matches), Elo pre-WP fallback otherwise.
+    p_eff_w = np.where(
+        t_matches["mkt_wp_w"].to_numpy(dtype=np.float64) > 0.0,
+        t_matches["mkt_wp_w"].to_numpy(dtype=np.float64),
+        t_matches["winner_pre_wp"].to_numpy(dtype=np.float64),
+    )
+
     # Long player-match table (2 rows per match)
     w_side = pd.DataFrame({
         "player_key": t_matches["winner_key"],
@@ -865,6 +1165,7 @@ def main() -> None:
         "is_slam": (t_matches["tourney_level"] == "Grand Slam"),
         "won": True,
         "elo": t_matches["winner_elo"],
+        "pre_wp_eff": p_eff_w,
         "is_decider": t_matches["is_decider"],
         "is_comeback_win": t_matches["is_comeback"],
         "is_upset_win": t_matches["upset_flag"],
@@ -878,6 +1179,7 @@ def main() -> None:
         "is_slam": (t_matches["tourney_level"] == "Grand Slam"),
         "won": False,
         "elo": t_matches["loser_elo"],
+        "pre_wp_eff": 1.0 - p_eff_w,
         "is_decider": t_matches["is_decider"],
         "is_comeback_win": False,
         "is_upset_win": False,
@@ -923,6 +1225,13 @@ def main() -> None:
     pm["clay_m"] = (pm["surface"] == "Clay").astype(np.int32)
     pm["grass_w"] = ((pm["surface"] == "Grass") & pm["won"]).astype(np.int32)
     pm["grass_m"] = (pm["surface"] == "Grass").astype(np.int32)
+    is_fav_pm = pm["pre_wp_eff"] >= 0.5
+    pm["fav_w"] = (is_fav_pm & pm["won"]).astype(np.int32)
+    pm["fav_l"] = (is_fav_pm & (~pm["won"])).astype(np.int32)
+    pm["dog_w"] = ((~is_fav_pm) & pm["won"]).astype(np.int32)
+    pm["dog_l"] = ((~is_fav_pm) & (~pm["won"])).astype(np.int32)
+    pm["fav_exp_w"] = np.where(is_fav_pm, pm["pre_wp_eff"].to_numpy(dtype=np.float64), 0.0)
+    pm["dog_exp_w"] = np.where(~is_fav_pm, pm["pre_wp_eff"].to_numpy(dtype=np.float64), 0.0)
 
     pl = pm.groupby("player_key", as_index=False).agg(
         matches=("won", "size"),
@@ -940,6 +1249,12 @@ def main() -> None:
         clay_m=("clay_m", "sum"),
         grass_w=("grass_w", "sum"),
         grass_m=("grass_m", "sum"),
+        fav_w=("fav_w", "sum"),
+        fav_l=("fav_l", "sum"),
+        fav_exp_wins=("fav_exp_w", "sum"),
+        dog_w=("dog_w", "sum"),
+        dog_l=("dog_l", "sum"),
+        dog_exp_wins=("dog_exp_w", "sum"),
     )
     pl = pl[pl["matches"] >= MIN_PLAYER_MATCHES].copy()
     pl = pl.merge(ps_agg, on="player_key", how="left")
@@ -960,6 +1275,7 @@ def main() -> None:
     pl["hard_win_pct"] = np.where(pl["hard_m"] > 0, pl["hard_w"] * 100.0 / pl["hard_m"], 0.0)
     pl["clay_win_pct"] = np.where(pl["clay_m"] > 0, pl["clay_w"] * 100.0 / pl["clay_m"], 0.0)
     pl["grass_win_pct"] = np.where(pl["grass_m"] > 0, pl["grass_w"] * 100.0 / pl["grass_m"], 0.0)
+    pl["dog_overperf"] = (pl["dog_w"].to_numpy(dtype=np.float64) - pl["dog_exp_wins"].to_numpy(dtype=np.float64))
 
     t_players = (
         pl[[
@@ -970,6 +1286,8 @@ def main() -> None:
             "tb_won", "tb_played", "tb_pct",
             "decider_won", "decider_played", "decider_pct",
             "comeback_wins", "upset_wins",
+            "fav_w", "fav_l", "fav_exp_wins",
+            "dog_w", "dog_l", "dog_exp_wins", "dog_overperf",
             "total_set_wpa_pp", "clutch_set_wpa_pp",
             "hard_win_pct", "clay_win_pct", "grass_win_pct",
         ]]
@@ -980,6 +1298,7 @@ def main() -> None:
         "matches", "wins", "losses", "slam_wins", "slam_matches",
         "tb_won", "tb_played", "decider_won", "decider_played",
         "comeback_wins", "upset_wins",
+        "fav_w", "fav_l", "dog_w", "dog_l",
     ]:
         t_players[ic] = t_players[ic].astype(np.int32)
 
@@ -1007,6 +1326,7 @@ def main() -> None:
     # 7. Post-write round-trip sanity & telescopic verification on the ACTUAL written float32 Parquets!
     rt_m = pd.read_parquet(out_dir / "tennis_explorer_matches.parquet")
     rt_s = pd.read_parquet(out_dir / "tennis_explorer_sets.parquet")
+    rt_p = pd.read_parquet(out_dir / "tennis_explorer_players.parquet")
 
     neg_rt = int((rt_s["set_wpa_pp"] < 0.0).sum())
     assert neg_rt == 0, f"Round-trip negative set_wpa_pp count: {neg_rt}"
@@ -1014,6 +1334,10 @@ def main() -> None:
     assert bool(rt_s["wp_after"].between(0.0, 1.0).all()), "wp_after out of [0, 1]"
     assert bool(rt_m["winner_pre_wp"].between(0.0, 1.0).all()), "winner_pre_wp out of [0, 1]"
     assert bool(rt_m["min_winner_wp"].between(0.0, 1.0).all()), "min_winner_wp out of [0, 1]"
+    assert bool(rt_m["mkt_wp_w"].between(0.0, 1.0).all()), "mkt_wp_w out of [0, 1]"
+    assert bool((rt_m["w_mkt_odds"] >= 0.0).all() and (rt_m["l_mkt_odds"] >= 0.0).all()), "negative market odds"
+    assert bool(((rt_p["fav_w"] + rt_p["fav_l"] + rt_p["dog_w"] + rt_p["dog_l"]) == rt_p["matches"]).all()), "Fav/Dog match sum mismatch"
+    assert bool(((rt_p["fav_w"] + rt_p["dog_w"]) == rt_p["wins"]).all()), "Fav/Dog win sum mismatch"
 
     rt_s["_signed_w"] = np.where(rt_s["won_match"], rt_s["set_wpa_pp"].astype(np.float64), -rt_s["set_wpa_pp"].astype(np.float64))
     tele_check = rt_s.groupby("match_id", as_index=False)["_signed_w"].sum().merge(
@@ -1104,6 +1428,7 @@ def main() -> None:
                 "built_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "runtime_sec": round(time.time() - t_start, 2),
                 "calibration": calib_metrics,
+                "market_odds": odds_stats,
                 "max_telescopic_err_f64_pp": max_f64_tele_err,
                 "max_telescopic_err_f32_rt_pp": max_rt_tele_err,
                 "tables": summary,
