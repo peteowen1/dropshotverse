@@ -384,5 +384,23 @@ if tape.exists():
 else:
     print("  skipped: point tape not present")
 
+hdr("23. Grand Slam 10-point deciding-set tiebreak does not lock at 7-5")
+p_tb7 = p_match_from_state(0.65, 0.65, 2, 2, 6, 6, True, 5, 7, 5, deciding_tb_10=False)
+p_tb10 = p_match_from_state(0.65, 0.65, 2, 2, 6, 6, True, 5, 7, 5, deciding_tb_10=True)
+print(f"  2-2, 6-6, 7-5 in TB: 7-pt={p_tb7:.4f}, 10-pt={p_tb10:.4f}")
+assert p_tb7 == 1.0
+assert 0.70 < p_tb10 < 0.85, f"expected ~0.785 in 10-pt deciding TB at 7-5, got {p_tb10}"
+p_tb10_done = p_match_from_state(0.65, 0.65, 2, 2, 6, 6, True, 5, 10, 8, deciding_tb_10=True)
+assert p_tb10_done == 1.0
+
+hdr("24. Set 1 Game 1 break points (0-0, 0-0, 0-40) are live, not dropped")
+mm = copy.deepcopy(m)
+mm["team1"]["totalSetsWon"] = mm["team2"]["totalSetsWon"] = 0
+mm["scores"]["sets"] = [[{"score": 0}, {"score": 0}]]
+mm["scores"]["gameScore"] = ["0", "40"]
+st_g1 = d.live_state(mm)
+assert st_g1 is not None and st_g1["points1"] == 0 and st_g1["points2"] == 3, st_g1
+print(f"  0-0 0-0 0-40 live_state: points={st_g1['points1']}-{st_g1['points2']} ok")
+
 print("\nALL SEEDING TESTS PASSED")
 sys.exit(0)

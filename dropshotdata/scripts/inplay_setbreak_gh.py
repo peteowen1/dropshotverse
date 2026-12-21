@@ -98,7 +98,10 @@ def update_setbreak_win_prob(
     mu1 = float(logit(np.clip(p1_post, 1e-4, 1.0 - 1e-4)))
     mu2 = float(logit(np.clip(p2_post, 1e-4, 1.0 - 1e-4)))
 
-    # Exact eigen-rotated 2D GH quadrature (guarantees P1 <-> P2 symmetry!)
+    # Exact eigen-rotated 2D GH quadrature (guarantees P1 <-> P2 symmetry!).
+    # Note: `rho_form` here is the positive common-court/surface-speed correlation
+    # Corr(z1, z2) = +rho (matching deriv_dispersion_model.sigma_form_to_sum_diff,
+    # distinct from tennis_physics_gh's anti-correlated form shock -rho).
     rho = float(np.clip(rho_form, -0.99, 0.99))
     a_pos = np.sqrt(0.5 * (1.0 + rho))
     a_neg = np.sqrt(0.5 * (1.0 - rho))

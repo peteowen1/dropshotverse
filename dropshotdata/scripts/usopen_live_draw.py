@@ -290,7 +290,10 @@ def live_state(m: dict) -> dict | None:
               f"cannot locate the game score, leaving this match pre-match")
         return None
     games1, games2 = games[-1] if len(games) > sets1 + sets2 else (0, 0)
-    if sets1 + sets2 + games1 + games2 == 0:
+    in_tiebreak = games1 == 6 and games2 == 6
+    points1, points2 = parse_game_score(
+        (m.get("scores") or {}).get("gameScore"), in_tiebreak=in_tiebreak)
+    if sets1 + sets2 + games1 + games2 == 0 and points1 + points2 == 0:
         return None
 
     # The set said to be in progress must not already be won. The two fields
@@ -321,14 +324,6 @@ def live_state(m: dict) -> dict | None:
     # wrong roughly half the time it is asked. None means "not known", and the
     # solver symmetrises over both orders rather than guessing.
     played = sum(sum(g) for g in games)
-    in_tiebreak = games1 == 6 and games2 == 6
-
-    # The score within the game being played. Absent, empty and [null, null]
-    # all mean no game under way, which is 0-0. An advantage arrives as
-    # ['A', null], where the null means 40 - see parse_game_score, which is
-    # where every one of these shapes is decided, once.
-    points1, points2 = parse_game_score(
-        (m.get("scores") or {}).get("gameScore"), in_tiebreak)
     return {"sets1": sets1, "sets2": sets2, "games1": games1, "games2": games2,
             "p1_serves": s1, "in_tiebreak": in_tiebreak,
             "points1": points1, "points2": points2,
