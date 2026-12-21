@@ -52,7 +52,8 @@ _wp_cache: dict[tuple, float] = {}
 
 
 def wp(p1: float, p2: float, s1: int, s2: int, g1: int, g2: int,
-       p1_serves: bool, best_of: int, pt1: int = 0, pt2: int = 0) -> float:
+       p1_serves: bool, best_of: int, pt1: int = 0, pt2: int = 0,
+       deciding_tb_10: bool = False) -> float:
     """p_match_from_state, memoised on serve rates rounded to 1e-4.
 
     The rounding is the solve's real resolution, not a detail: at 1e-3 the
@@ -61,7 +62,7 @@ def wp(p1: float, p2: float, s1: int, s2: int, g1: int, g2: int,
     orders of magnitude clear at no measurable cost, because the states being
     memoised are shared across matches rather than within one solve.
     """
-    key = (round(p1, 4), round(p2, 4), s1, s2, g1, g2, p1_serves, best_of, pt1, pt2)
+    key = (round(p1, 4), round(p2, 4), s1, s2, g1, g2, p1_serves, best_of, pt1, pt2, bool(deciding_tb_10))
     v = _wp_cache.get(key)
     if v is None:
         v = p_match_from_state(*key)
@@ -70,53 +71,34 @@ def wp(p1: float, p2: float, s1: int, s2: int, g1: int, g2: int,
 
 
 def _opening(base: float, d: float, best_of: int,
-             p1_serves_first: bool | None) -> float:
+             p1_serves_first: bool | None,
+             deciding_tb_10: bool = False) -> float:
     """The opening-state probability for a serve split, over a known or
     unknown first server. None means unknown - during a tiebreak the feed's
     serve field names a point server, so who served game one cannot be
     recovered - and is answered by symmetrising, which is exactly the
     assumption the pre-match model itself makes."""
     if p1_serves_first is None:
-        return 0.5 * (wp(base + d, base - d, 0, 0, 0, 0, True, best_of)
-                      + wp(base + d, base - d, 0, 0, 0, 0, False, best_of))
-    return wp(base + d, base - d, 0, 0, 0, 0, p1_serves_first, best_of)
+        return 0.5 * (wp(base + d, base - d, 0, 0, 0, 0, True, best_of, deciding_tb_10=deciding_tb_10)
+                      + wp(base + d, base - d, 0, 0, 0, 0, False, best_of, deciding_tb_10=deciding_tb_10))
+    return wp(base + d, base - d, 0, 0, 0, 0, p1_serves_first, best_of, deciding_tb_10=deciding_tb_10)
 
 
 def solve_serves(p_target: float, base: float, best_of: int,
-                 p1_serves_first: bool | None) -> tuple[float, float]:
-    """(p1, p2) with p1 + p2 == 2*base whose opening-state probability ~= p_target.
-
-    Monotone increasing in the difference d, and d must be allowed to go
-    NEGATIVE: at d=0 the recursion states exactly 0.5, so searching only d>=0
-    clamps every match where the model makes player 1 the underdog to a coin
-    flip. The first version did that and anchor C2 caught it at a maximum error
-    of 0.496 - half the matches, silently, while the aggregate log-loss still
-    looked fine.
-
-    Solved against the recursion AT THE OPENING STATE with the actual first
-    server, not against hm.p_match. The two differ by the serve-order effect:
-    the pre-match model does not know who serves first, the recursion does, and
-    anchor C2 measured that gap at 0.027 when this solved against p_match.
-    Solving against the state the arm is evaluated from makes this exactly
-    "the model's pre-match number, then updated by the score".
-    """
+                 p1_serves_first: bool | None,
+                 deciding_tb_10: bool = False) -> tuple[float, float]:
+    """(p1, p2) with p1 + p2 == 2*base whose opening-state probability ~= p_target."""
     p_target = min(max(p_target, 1e-4), 1 - 1e-4)
     bound = min(base, 1 - base) * 0.999
     lo, hi = -bound, bound
     for _ in range(40):
         d = (lo + hi) / 2
-        if _opening(base, d, best_of, p1_serves_first) < p_target:
+        if _opening(base, d, best_of, p1_serves_first, deciding_tb_10=deciding_tb_10) < p_target:
             lo = d
         else:
             hi = d
     d = (lo + hi) / 2
-    # The bisection returns the closest achievable answer whether or not the
-    # target was reachable, so saturating at the bound is indistinguishable
-    # from solving unless the residual is checked. Measured across the whole
-    # clamped range it peaks at 0.00049 and d never exceeds 0.37 of the bound,
-    # so this does not fire today - it fires if SERVE_BASE or the recursion
-    # changes underneath it, which is the point.
-    residual = abs(_opening(base, d, best_of, p1_serves_first) - p_target)
+    residual = abs(_opening(base, d, best_of, p1_serves_first, deciding_tb_10=deciding_tb_10) - p_target)
     if residual > TOLERANCE:
         raise ValueError(
             f"solve_serves could not reach {p_target:.6f} from base {base:.6f} "
@@ -125,14 +107,18 @@ def solve_serves(p_target: float, base: float, best_of: int,
     return base + d, base - d
 
 
-def seeded_probability(p_pre: float, state: dict, tour: str, best_of: int) -> float:
+def seeded_probability(p_pre: float, state: dict, tour: str, best_of: int,
+                       deciding_tb_10: bool = True) -> float:
     """p(player 1 wins) given the model's pre-match number and the live score.
 
     `state` is one entry of `usopen_live_draw.load_live_draw()["live"]`, whose
     player 1 is the feed's team1 - the same orientation `p_pre` must be in.
+    Defaults to `deciding_tb_10=True` for Grand Slam 10-point deciding tiebreaks.
     """
     base = SERVE_BASE[tour]
-    p1, p2 = solve_serves(p_pre, base, best_of, state["p1_served_first"])
+    p1, p2 = solve_serves(p_pre, base, best_of, state["p1_served_first"],
+                          deciding_tb_10=deciding_tb_10)
     return wp(p1, p2, state["sets1"], state["sets2"],
               state["games1"], state["games2"], state["p1_serves"], best_of,
-              state.get("points1", 0), state.get("points2", 0))
+              state.get("points1", 0), state.get("points2", 0),
+              deciding_tb_10=deciding_tb_10)

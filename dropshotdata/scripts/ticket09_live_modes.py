@@ -243,7 +243,8 @@ def p_tiebreak_from_state(pa: float, pb: float, a: int, b: int,
 
 
 def p_set_from_state(p1: float, p2: float, games1: int, games2: int,
-                     p1_serves_next: bool, points1: int = 0, points2: int = 0) -> float:
+                     p1_serves_next: bool, points1: int = 0, points2: int = 0,
+                     tb_target: int = 7) -> float:
     """P(player1 wins the SET) from an arbitrary in-progress game score.
 
     `points1`/`points2` are the point score WITHIN the game now being played
@@ -252,48 +253,26 @@ def p_set_from_state(p1: float, p2: float, games1: int, games2: int,
     asserted in tune_scratch/test_inmatch_seeding.py, because every caller that
     does not pass them must keep getting the number it got before.
 
-    Only the CURRENT game uses them. Every later game in the recursion starts
-    at 0-0, which is what p_game and p_tiebreak already assume."""
+    `tb_target` sets the tiebreak target (7 for standard sets, 10 for post-2022
+    Grand Slam deciding-set match tiebreaks).
+
+    Only the CURRENT game uses `points1`/`points2`. Every later game in the
+    recursion starts at 0-0, which is what p_game and p_tiebreak already assume."""
+    tb_00 = (p_tiebreak(p1, p2) if tb_target == 7
+             else p_tiebreak_from_state(p1, p2, 0, 0, True, target=tb_target))
     states = {(games1, games2): 1.0}
     final = 0.0
     for _ in range(20):
         nxt = {}
         for (a, b), pr in states.items():
             if set_is_decided(a, b):
-                # This fires only for a score handed IN as the set in progress:
-                # the transitions below score a finished set directly and never
-                # put one back in `states`. It used to `continue`, which drops
-                # the mass instead of awarding it, so the function returned 0.0
-                # for every already-won set - 6-4, 7-5, 7-6, all of them.
-                #
-                # Reached whenever the feed's `totalSetsWon` lags its
-                # `scores.sets` by one poll, and the shape is the worst kind:
-                # at 5-4 the server sat at 0.946, and WINNING that set 6-4 took
-                # them to 0.649. usopen_live_draw now refuses that state
-                # outright; this makes the function correct for it regardless
-                # of who calls it.
                 final += pr if a > b else 0.0
                 continue
             if a == 6 and b == 6:
-                # A set at 6-6 IS the tiebreak: no thirteenth game is played,
-                # so the set-winner is p_tiebreak and nothing else.
-                #
-                # This used to fall through to the game step below, which
-                # played one more game and THEN applied the tiebreak on top,
-                # giving pa*tb + (1-pa)*(1-tb) instead of tb. The error reached
-                # 0.42, and it showed up as the same 6-6 position being worth
-                # 0.687 or 0.443 depending only on who was marked as serving -
-                # when a tiebreak's outcome here does not depend on that at all.
-                #
-                # It survived because the anchor anyone would reach for hides
-                # it: with two equal players pa = 0.5 and tb = 0.5, so the
-                # wrong expression returns exactly 0.5, which is also the right
-                # answer. Asymmetric pairings are where it bites, which is
-                # every pairing that matters.
                 final += pr * (p_tiebreak_from_state(p1, p2, points1, points2,
-                                                     p1_serves_next)
+                                                     p1_serves_next, target=tb_target)
                                if (a, b) == (games1, games2)
-                               else p_tiebreak(p1, p2))
+                               else tb_00)
                 continue
             idx = (a + b) - (games1 + games2)
             a_serves = (idx % 2 == 0) == p1_serves_next
@@ -311,8 +290,7 @@ def p_set_from_state(p1: float, p2: float, games1: int, games2: int,
                 if (na >= 6 or nb >= 6) and abs(na - nb) >= 2 and max(na, nb) <= 7:
                     final += prob if na > nb else 0.0
                 elif na == 7 or nb == 7:
-                    tb = p_tiebreak(p1, p2)
-                    final += prob * (tb if na == 7 else (1 - tb))
+                    final += prob * (tb_00 if na == 7 else (1 - tb_00))
                 else:
                     nxt[(na, nb)] = nxt.get((na, nb), 0.0) + prob
         states = nxt
@@ -324,43 +302,38 @@ def p_set_from_state(p1: float, p2: float, games1: int, games2: int,
 
 def p_match_from_state(p1: float, p2: float, sets1: int, sets2: int,
                        games1: int, games2: int, p1_serves_next: bool,
-                       best_of: int, points1: int = 0, points2: int = 0) -> float:
+                       best_of: int, points1: int = 0, points2: int = 0,
+                       deciding_tb_10: bool = False) -> float:
     """P(player1 wins the match) from an arbitrary (sets, games) state.
 
-    Bug caught by the (0,0,0,0)-boundary self-test: an earlier version gave
-    every FUTURE (not-yet-reached) set a flat 50/50, instead of this pairing's
-    real set-win probability - understating the leader's true edge by ~0.15-0.19
-    in the boundary case. Fixed by computing q_current (the set in progress,
-    from the games actually played) separately from q_fresh (any future set,
-    symmetrised over serve order exactly like the original p_match)."""
+    When `deciding_tb_10=True`, the deciding set (sets1 == need - 1 and
+    sets2 == need - 1) uses a 10-point match tiebreak at 6-6 (post-2022 Grand
+    Slam rule, including US Open) instead of prematurely locking at 7-5.
+    """
     need = 2 if best_of == 3 else 3
     if sets1 == need:
         return 1.0
     if sets2 == need:
         return 0.0
-    # Verified against p_match at the (0,0,0,0) boundary. Symmetrised over
-    # serve order it now matches to machine precision.
-    #
-    # It used to sit ~0.4% off, and that residual was written up here as "a
-    # real, understood convention difference, not a bug". It was a bug: the
-    # 6-6 handling in p_set_from_state played a thirteenth game and then
-    # applied the tiebreak on top of it. Explaining a discrepancy away is how
-    # it survived, so the boundary agreement is now asserted in
-    # tune_scratch/test_inmatch_seeding.py rather than described in a comment.
-    #
-    # The remaining asymmetry is genuine and is the reason both orders are
-    # averaged above: p_match never knows who serves first, while a real
-    # in-progress match does.
+    cur_tb = 10 if (deciding_tb_10 and sets1 == need - 1 and sets2 == need - 1) else 7
     q_current = p_set_from_state(p1, p2, games1, games2, p1_serves_next,
-                                 points1, points2)
-    q_fresh = 0.5 * (p_set_from_state(p1, p2, 0, 0, True)
-                     + p_set_from_state(p1, p2, 0, 0, False))
+                                 points1, points2, tb_target=cur_tb)
+    q_fresh = 0.5 * (p_set_from_state(p1, p2, 0, 0, True, tb_target=7)
+                     + p_set_from_state(p1, p2, 0, 0, False, tb_target=7))
+    q_dec = (0.5 * (p_set_from_state(p1, p2, 0, 0, True, tb_target=10)
+                    + p_set_from_state(p1, p2, 0, 0, False, tb_target=10))
+             if deciding_tb_10 else q_fresh)
     states = {(sets1, sets2): 1.0}
     final = 0.0
     for _ in range(need * 2):
         nxt = {}
         for (a, b), pr in states.items():
-            qq = q_current if (a, b) == (sets1, sets2) else q_fresh
+            if (a, b) == (sets1, sets2):
+                qq = q_current
+            elif deciding_tb_10 and a == need - 1 and b == need - 1:
+                qq = q_dec
+            else:
+                qq = q_fresh
             for winner, w in ((0, qq), (1, 1 - qq)):
                 na, nb = (a + 1, b) if winner == 0 else (a, b + 1)
                 prob = pr * w
