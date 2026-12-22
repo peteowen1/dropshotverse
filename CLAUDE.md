@@ -34,17 +34,12 @@ The two laptop US Open tasks (`DropshotverseUSOpenLiveSim`,
 `DropshotverseUSOpenCapture`) were disabled 2026-09-15. See `docs/HOME.md`
 "What is live" (D-13, D-14).
 
-## Key scripts (`dropshotdata/scripts/`)
+## Script notes (`dropshotdata/scripts/`)
 
-- `simulate_usopen_live.py` — re-simulate from the live bracket; refuses to
-  write if an anchor fails, so the site keeps the last good projection.
-- `train_best_model.py` — the shipped XGBoost, end to end. `xgb_bt_rating.py`
-  caches the 5-seed bag under `tune_scratch/xgb_bagged_model_cache_v2_setgame/`.
-- `hierarchical_model.py` — the point model. Not shipped standalone (issue #1).
-- `fetch_wta_upcoming.py` — calendar and entry lists for upcoming WTA events.
-- `build_point_table.py` — the US Open point table, with coverage gates.
-- `check_blog_data_freshness.py` — `--url` checks the published copy.
-- `publish_archive_release.py`, `publish_model_inputs_release.py` — the Releases.
+- `simulate_usopen_live.py` refuses to write if an anchor fails, so the site keeps the last good projection.
+- `train_best_model.py` is the shipped XGBoost; `xgb_bt_rating.py` caches the 5-seed bag under `tune_scratch/xgb_bagged_model_cache_v2_setgame/`.
+- `hierarchical_model.py` (the point model) is not shipped standalone (issue #1).
+- `check_blog_data_freshness.py --url` checks the published copy.
 
 ## Rules that have bitten here
 
