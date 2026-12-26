@@ -38,7 +38,7 @@ The two laptop US Open tasks (`DropshotverseUSOpenLiveSim`,
 
 - `simulate_usopen_live.py` refuses to write if an anchor fails, so the site keeps the last good projection.
 - `train_best_model.py` is the shipped XGBoost; `xgb_bt_rating.py` caches the 5-seed bag under `tune_scratch/xgb_bagged_model_cache_v2_setgame/`.
-- `hierarchical_model.py` (the point model) is not shipped standalone (issue #1).
+- `hierarchical_model.py` — the point model; by default integrates match probability over posterior epistemic and form variance (2D Gauss-Hermite, `p_match_posterior()`, `DSV_HIER_POSTERIOR_GH=0` restores point plug-in). Not shipped standalone (issue #1).
 - `check_blog_data_freshness.py --url` checks the published copy.
 
 ## Rules that have bitten here
