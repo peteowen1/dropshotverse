@@ -3,7 +3,10 @@
 > Living queue. Sessions update this when they finish work (rule in `C:\dev\CLAUDE.md`).
 > Decision log: [DECISIONS.md](DECISIONS.md) · Vault map: [HOME.md](HOME.md) ·
 > Rolled-off narrative: [backlog/](backlog/)
-> Last updated: **2026-12-12.**
+> Last updated: **2026-12-27.**
+>
+> **Session update (2026-12-27, D-67):**
+> - **Shipped Dual-Track In-Match Win Probability (`wp_neutral` + `wpa_neutral` alongside `wp_full`):** added `dropshotdata/scripts/wp_neutral.py` (re-exported via `inmatch_seeding.py`) and `tests/test_wp_neutral.py` (87/87 PASS, 0 FAIL). Scoreboard-only exact Markov/DP `wp_neutral` uses tour/surface average `p_srv_avg` with zero player-identity inputs (exact `0.500` at 0-0, Bo3/Bo5, 10-pt Slam deciding TB, exact zero-sum + martingale `wpa_neutral`) for fair clutch/WPA player credit across favourites and underdogs. Verified on 2026 US Open main draw (`47,431` pts, `254` matches: C1 `0.500000`, C2 `100.0%`, C3 `-0.0068`, LL `0.57940`, Brier `0.18329`).
 >
 > **Session update (2026-12-12, D-66):**
 > - **Fixed `days_since_last = 21.0` fabrication bug** in `export_v7_live_ratings.py` (1,440 inactive players across 401-545d lookback gap now carry true `days_since_last` capped at 365.0; hard `stale_fab == 0` anchor added).

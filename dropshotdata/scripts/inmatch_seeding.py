@@ -122,3 +122,16 @@ def seeded_probability(p_pre: float, state: dict, tour: str, best_of: int,
               state["games1"], state["games2"], state["p1_serves"], best_of,
               state.get("points1", 0), state.get("points2", 0),
               deciding_tb_10=deciding_tb_10)
+
+
+# Dual-track exports: player-aware `wp_full` alongside scoreboard-only `wp_neutral`
+# and zero-sum `wpa_neutral` for fair clutch/WPA player attribution.
+from wp_neutral import (  # noqa: E402, F401
+    SURFACE_SERVE_AVG,
+    TOUR_SERVE_AVG,
+    resolve_neutral_serve_prob,
+    wp_full,
+    wp_neutral,
+    wpa_neutral,
+    wpa_neutral_sequence,
+)
