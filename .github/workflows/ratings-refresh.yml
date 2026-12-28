@@ -132,6 +132,14 @@ jobs:
           python export_v7_live_ratings.py
           echo "::notice::export_v7_live_ratings took $(( $(date +%s) - start )) s"
 
+      - name: Build Serve & Return dual-track skill parquets (SNAPPY)
+        working-directory: dropshotdata/scripts
+        shell: bash
+        run: |
+          start=$(date +%s)
+          python export_serve_return_skill.py
+          echo "::notice::export_serve_return_skill took $(( $(date +%s) - start )) s"
+
       - name: Validate
         shell: bash
         run: |
@@ -189,6 +197,36 @@ jobs:
               dd_mod = json.load(fh)
           ddm.validate_deriv_dispersion_model_json(dd_mod)
           print(f"v7_deriv_dispersion_model.json verified: {dd_mod.get('model_version')} ({len(dd_mod['feature_names'])} features)")
+          import pyarrow.parquet as pq
+          for sr_name, min_rows, req_cols in [
+              (
+                  "serve-return-skill.parquet",
+                  1500,
+                  {"player_id", "player_name", "tour", "last_match_date", "is_active", "serve_pts", "return_pts", "serve_skill_100", "return_skill_100", "total_skill_100", "hard_skill_100", "clay_skill_100", "grass_skill_100"},
+              ),
+              (
+                  "serve-return-weekly.parquet",
+                  40000,
+                  {"player_id", "player_name", "tour", "ym", "match_date", "serve_skill_100", "return_skill_100", "total_skill_100", "cum_pts"},
+              ),
+          ]:
+              sr_path = f"dropshotdata/blog/{sr_name}"
+              pf = pq.ParquetFile(sr_path)
+              assert pf.metadata.num_rows >= min_rows, f"{sr_name} too few rows: {pf.metadata.num_rows}"
+              codecs = {
+                  pf.metadata.row_group(r).column(c).compression
+                  for r in range(pf.num_row_groups)
+                  for c in range(pf.metadata.num_columns)
+              }
+              assert codecs == {"SNAPPY"}, f"{sr_name} must use SNAPPY compression (hyparquet), got {codecs}"
+              int64_cols = [f.name for f in pf.schema_arrow if str(f.type) == "int64"]
+              assert not int64_cols, f"{sr_name} has JS-unsafe int64 columns: {int64_cols}"
+              sr_df = pf.read().to_pandas()
+              assert req_cols.issubset(set(sr_df.columns)), f"{sr_name} missing columns: {req_cols - set(sr_df.columns)}"
+              assert {"atp", "wta"}.issubset(set(sr_df["tour"].unique())), f"{sr_name} missing tour coverage"
+              for col in ("serve_skill_100", "return_skill_100", "total_skill_100"):
+                  assert np.all(np.isfinite(sr_df[col].to_numpy(dtype=float))), f"{sr_name} non-finite in {col}"
+              print(f"{sr_name} verified: {sr_df.shape}, codecs={codecs}")
           EOF
 
       - uses: actions/setup-node@v7
@@ -244,6 +282,17 @@ jobs:
           else
             echo "::error::v7_deriv_dispersion_model.json not produced"; exit 1
           fi
+          for sr_file in serve-return-skill.parquet serve-return-weekly.parquet; do
+            if [ -f "dropshotdata/blog/${sr_file}" ]; then
+              for attempt in 1 2 3; do
+                wrangler r2 object put "inthegame-data/tennis/${sr_file}" --file "dropshotdata/blog/${sr_file}" --content-type "application/vnd.apache.parquet" --cache-control "public, max-age=300" --remote && break
+                echo "::warning::${sr_file} upload attempt $attempt failed"; sleep $(( 2 ** attempt ))
+                [ $attempt -eq 3 ] && exit 1
+              done
+            else
+              echo "::error::${sr_file} not produced"; exit 1
+            fi
+          done
 
       - name: Verify the published copy
         if: ${{ !inputs.dry_run }}
