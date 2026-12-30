@@ -64,6 +64,16 @@ BASE_SPW_BY_TOUR_SURFACE = {
 # zero regression on WTA where w_wta=0.0 preserves empirical straight-sets calibration).
 MATCHUP_SR_SPW_WEIGHT_BY_TOUR = {"atp": 0.85, "wta": 0.0}
 ATP_INDOOR_HARD_SPW_LOGIT_BUMP = 0.04
+# Strictly pre-holdout (< 2025-07-01) ATP Main Tour `sr_shift` means when `tourney_cpi_spw` is present.
+# Subtracting these inside `compute_matchup_base_spw()` prevents double-counting ATP main-tour & indoor
+# serve strength on top of `tourney_cpi_spw` (locked 2025-07..2026-06 6% AU Betfair OOS: ATP Main Totals
+# +1.32% -> +9.75% / +7.57% exB, Indoor Totals -28.2% -> +7.6%, Bo5 Slam Totals +24.2% -> +28.3% / +24.6% exB).
+ATP_SR_SHIFT_CPI_MEAN_BY_ENV = {
+    "clay": 0.0211,
+    "grass": 0.0370,
+    "hard": 0.0435,
+    "hard_indoor": 0.0684,
+}
 # Fallback calibrated v7.1 Ridge BT weights (used only if frozen R1_L2_Offset_Lean bundle or rich state is absent)
 LOGIT_SCALE_BY_TOUR = {"atp": 1.90, "wta": 2.03}
 FAST_DELTA_WEIGHT_BY_TOUR = {"atp": 2.87, "wta": 2.61}
@@ -607,6 +617,9 @@ def compute_matchup_base_spw(
         - _f(r1.get("rsr_b"), 0.0) - _f(r1.get(f"rsr_bs_{s_key}"), 0.0)
     )
     sr_shift = 0.5 * (sr1 + sr2)
+    if t_key == "atp" and has_cpi:
+        env_key = "hard_indoor" if (s_key == "hard" and bool(is_indoor)) else s_key
+        sr_shift -= ATP_SR_SHIFT_CPI_MEAN_BY_ENV.get(env_key, 0.0)
     return float(max(0.48, min(0.74, _sigmoid(_logit(base_env) + w_sr * sr_shift + indoor_lgt))))
 
 
