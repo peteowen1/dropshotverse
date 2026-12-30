@@ -104,12 +104,17 @@ def test_atp_servebot_matchup_base_spw_tiebreak_skew_and_symmetry() -> None:
     assert m_bots["exp_total_games"] > m_grds["exp_total_games"] + 1.5
     assert m_bots["p_straight_sets"] < m_grds["p_straight_sets"] - 0.01
 
-    # Indoor hard raises ATP base_spw when tourney_cpi_spw is absent, and does not double-count when CPI is provided
+    # Indoor hard raises ATP base_spw when tourney_cpi_spw is absent, and centers sr_shift by environment
+    # when CPI is provided so indoor serve strength is never double-counted on top of tourney_cpi_spw.
     m_ind = ev7.price_v7_matchup(bot1, bot2, tour="atp", surface="Hard", best_of=3, is_indoor=True)
     assert m_ind["base_spw"] > m_bots["base_spw"]
     m_cpi_out = ev7.price_v7_matchup(bot1, bot2, tour="atp", surface="Hard", best_of=3, tourney_cpi_spw=0.655, is_indoor=False)
     m_cpi_in = ev7.price_v7_matchup(bot1, bot2, tour="atp", surface="Hard", best_of=3, tourney_cpi_spw=0.655, is_indoor=True)
-    assert abs(m_cpi_out["base_spw"] - m_cpi_in["base_spw"]) < 1e-12
+    assert m_cpi_in["base_spw"] < m_cpi_out["base_spw"]
+    # An indoor-average ATP matchup (sr_shift == ATP_SR_SHIFT_CPI_MEAN_BY_ENV["hard_indoor"]) lands exactly on CPI
+    avg_ind = {"rsr_a": ev7.ATP_SR_SHIFT_CPI_MEAN_BY_ENV["hard_indoor"], "rsr_b": 0.0}
+    spw_avg_ind = ev7.compute_matchup_base_spw(avg_ind, avg_ind, tour="atp", surface="Hard", tourney_cpi_spw=0.665, is_indoor=True)
+    assert abs(spw_avg_ind - 0.665) < 1e-9
 
     # WTA keeps base_spw invariant to rsr_a/rsr_b (w_wta=0.0 preserves zero WTA drift)
     w_bots = ev7.compute_matchup_base_spw(bot1, bot2, tour="wta", surface="Hard")
