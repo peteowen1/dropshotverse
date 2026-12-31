@@ -350,6 +350,8 @@ def _price_tennis_p_match_only(
     sigma_form: float = 0.22,
     rho_form: float = 0.85,
     n_quad: int = 5,
+    sigma_sum_override: np.ndarray | float | None = None,
+    sigma_diff_override: np.ndarray | float | None = None,
 ) -> np.ndarray:
     m1 = np.atleast_1d(np.asarray(d1_mean, dtype=float))
     v1 = np.atleast_1d(np.asarray(d1_var, dtype=float))
@@ -360,14 +362,20 @@ def _price_tennis_p_match_only(
     zi, zj, wij = _gh_2d_grid(n_quad)
     q = len(wij)
 
-    s1 = np.sqrt(np.maximum(v1 + sigma_form ** 2, 1e-9))
-    s2 = np.sqrt(np.maximum(v2 + sigma_form ** 2, 1e-9))
-    rho_eff = np.clip(rho_form * (sigma_form ** 2) / np.maximum(s1 * s2, 1e-9), -0.99, 0.99)
-    a_pos = np.sqrt(0.5 * (1.0 + rho_eff))
-    a_neg = np.sqrt(0.5 * (1.0 - rho_eff))
+    if sigma_sum_override is not None and sigma_diff_override is not None:
+        sig_sum = np.broadcast_to(np.asarray(sigma_sum_override, dtype=float), (n,))
+        sig_diff = np.broadcast_to(np.asarray(sigma_diff_override, dtype=float), (n,))
+        p1 = gh.sigmoid_vec((m1[:, None] + sig_sum[:, None] * zi[None, :] + sig_diff[:, None] * zj[None, :]).ravel())
+        p2 = gh.sigmoid_vec((m2[:, None] + sig_sum[:, None] * zi[None, :] - sig_diff[:, None] * zj[None, :]).ravel())
+    else:
+        s1 = np.sqrt(np.maximum(v1 + sigma_form ** 2, 1e-9))
+        s2 = np.sqrt(np.maximum(v2 + sigma_form ** 2, 1e-9))
+        rho_eff = np.clip(rho_form * (sigma_form ** 2) / np.maximum(s1 * s2, 1e-9), -0.99, 0.99)
+        a_pos = np.sqrt(0.5 * (1.0 + rho_eff))
+        a_neg = np.sqrt(0.5 * (1.0 - rho_eff))
 
-    p1 = gh.sigmoid_vec((m1[:, None] + s1[:, None] * (a_pos[:, None] * zi[None, :] + a_neg[:, None] * zj[None, :])).ravel())
-    p2 = gh.sigmoid_vec((m2[:, None] + s2[:, None] * (a_pos[:, None] * zi[None, :] - a_neg[:, None] * zj[None, :])).ravel())
+        p1 = gh.sigmoid_vec((m1[:, None] + s1[:, None] * (a_pos[:, None] * zi[None, :] + a_neg[:, None] * zj[None, :])).ravel())
+        p2 = gh.sigmoid_vec((m2[:, None] + s2[:, None] * (a_pos[:, None] * zi[None, :] - a_neg[:, None] * zj[None, :])).ravel())
     h1 = gh.p_game_vec(p1)
     h2 = gh.p_game_vec(p2)
     p_tb_win = gh.p_tiebreak_vec(p1, p2)
@@ -388,8 +396,10 @@ def price_tennis_derivatives(
     sigma_form: float = 0.22,
     rho_form: float = 0.85,
     n_quad: int = 5,
+    sigma_sum_override: np.ndarray | float | None = None,
+    sigma_diff_override: np.ndarray | float | None = None,
 ) -> pd.DataFrame:
-    """Price coherent Tennis Match Odds + Set Betting + Tiebreak + Total Games."""
+    """Price coherent Tennis Match Odds + Set Betting + Number of Sets + Win-a-Set + Tiebreak + Total Games."""
     m1 = np.atleast_1d(np.asarray(d1_mean, dtype=float))
     v1 = np.atleast_1d(np.asarray(d1_var, dtype=float))
     m2 = np.atleast_1d(np.asarray(d2_mean, dtype=float))
@@ -399,14 +409,20 @@ def price_tennis_derivatives(
     zi, zj, wij = _gh_2d_grid(n_quad)
     q = len(wij)
 
-    s1 = np.sqrt(np.maximum(v1 + sigma_form ** 2, 1e-9))
-    s2 = np.sqrt(np.maximum(v2 + sigma_form ** 2, 1e-9))
-    rho_eff = np.clip(rho_form * (sigma_form ** 2) / np.maximum(s1 * s2, 1e-9), -0.99, 0.99)
-    a_pos = np.sqrt(0.5 * (1.0 + rho_eff))
-    a_neg = np.sqrt(0.5 * (1.0 - rho_eff))
+    if sigma_sum_override is not None and sigma_diff_override is not None:
+        sig_sum = np.broadcast_to(np.asarray(sigma_sum_override, dtype=float), (n,))
+        sig_diff = np.broadcast_to(np.asarray(sigma_diff_override, dtype=float), (n,))
+        p1 = gh.sigmoid_vec((m1[:, None] + sig_sum[:, None] * zi[None, :] + sig_diff[:, None] * zj[None, :]).ravel())
+        p2 = gh.sigmoid_vec((m2[:, None] + sig_sum[:, None] * zi[None, :] - sig_diff[:, None] * zj[None, :]).ravel())
+    else:
+        s1 = np.sqrt(np.maximum(v1 + sigma_form ** 2, 1e-9))
+        s2 = np.sqrt(np.maximum(v2 + sigma_form ** 2, 1e-9))
+        rho_eff = np.clip(rho_form * (sigma_form ** 2) / np.maximum(s1 * s2, 1e-9), -0.99, 0.99)
+        a_pos = np.sqrt(0.5 * (1.0 + rho_eff))
+        a_neg = np.sqrt(0.5 * (1.0 - rho_eff))
 
-    p1 = gh.sigmoid_vec((m1[:, None] + s1[:, None] * (a_pos[:, None] * zi[None, :] + a_neg[:, None] * zj[None, :])).ravel())
-    p2 = gh.sigmoid_vec((m2[:, None] + s2[:, None] * (a_pos[:, None] * zi[None, :] - a_neg[:, None] * zj[None, :])).ravel())
+        p1 = gh.sigmoid_vec((m1[:, None] + s1[:, None] * (a_pos[:, None] * zi[None, :] + a_neg[:, None] * zj[None, :])).ravel())
+        p2 = gh.sigmoid_vec((m2[:, None] + s2[:, None] * (a_pos[:, None] * zi[None, :] - a_neg[:, None] * zj[None, :])).ravel())
     h1 = gh.p_game_vec(p1)
     h2 = gh.p_game_vec(p2)
     p_tb_win = gh.p_tiebreak_vec(p1, p2)
@@ -444,20 +460,38 @@ def price_tennis_derivatives(
         (p20 + p02) * (1.0 - qtb ** 2) + (p21 + p12) * (1.0 - qtb ** 3),
     )
 
+    p_2_0_out = np.where(is5, 0.0, p20) @ wij
+    p_2_1_out = np.where(is5, 0.0, p21) @ wij
+    p_1_2_out = np.where(is5, 0.0, p12) @ wij
+    p_0_2_out = np.where(is5, 0.0, p02) @ wij
+    p_3_0_out = np.where(is5, p30, 0.0) @ wij
+    p_3_1_out = np.where(is5, p31, 0.0) @ wij
+    p_3_2_out = np.where(is5, p32, 0.0) @ wij
+    p_2_3_out = np.where(is5, p23, 0.0) @ wij
+    p_1_3_out = np.where(is5, p13, 0.0) @ wij
+    p_0_3_out = np.where(is5, p03, 0.0) @ wij
+    is5_1d = bo == 5
+
     out = {
         "p_match": pm @ wij,
-        "p_2_0": np.where(is5, 0.0, p20) @ wij,
-        "p_2_1": np.where(is5, 0.0, p21) @ wij,
-        "p_1_2": np.where(is5, 0.0, p12) @ wij,
-        "p_0_2": np.where(is5, 0.0, p02) @ wij,
-        "p_3_0": np.where(is5, p30, 0.0) @ wij,
-        "p_3_1": np.where(is5, p31, 0.0) @ wij,
-        "p_3_2": np.where(is5, p32, 0.0) @ wij,
-        "p_2_3": np.where(is5, p23, 0.0) @ wij,
-        "p_1_3": np.where(is5, p13, 0.0) @ wij,
-        "p_0_3": np.where(is5, p03, 0.0) @ wij,
+        "p_2_0": p_2_0_out,
+        "p_2_1": p_2_1_out,
+        "p_1_2": p_1_2_out,
+        "p_0_2": p_0_2_out,
+        "p_3_0": p_3_0_out,
+        "p_3_1": p_3_1_out,
+        "p_3_2": p_3_2_out,
+        "p_2_3": p_2_3_out,
+        "p_1_3": p_1_3_out,
+        "p_0_3": p_0_3_out,
         "p_straight_sets": p_str @ wij,
         "p_deciding_set": p_dec @ wij,
+        "p_2_sets": np.where(is5_1d, 0.0, p_2_0_out + p_0_2_out),
+        "p_3_sets": np.where(is5_1d, p_3_0_out + p_0_3_out, p_2_1_out + p_1_2_out),
+        "p_4_sets": np.where(is5_1d, p_3_1_out + p_1_3_out, 0.0),
+        "p_5_sets": np.where(is5_1d, p_3_2_out + p_2_3_out, 0.0),
+        "p_p1_wins_set": np.where(is5_1d, 1.0 - p_0_3_out, 1.0 - p_0_2_out),
+        "p_p2_wins_set": np.where(is5_1d, 1.0 - p_3_0_out, 1.0 - p_2_0_out),
         "p_tiebreak_match": p_tb_m @ wij,
         "exp_total_games": (e_sets * eg_set_2d) @ wij,
     }
@@ -473,8 +507,16 @@ def price_set_betting_from_match_prob(
     rho_form: float = 0.85,
     n_quad: int = 5,
     n_iter: int = 24,
+    sigma_sum_override: np.ndarray | float | None = None,
+    sigma_diff_override: np.ndarray | float | None = None,
 ) -> pd.DataFrame:
-    """Seed exact 2D GH derivative markets from any calibrated Match Odds probability."""
+    """Seed exact 2D GH derivative markets from any calibrated Match Odds probability.
+
+    Pass optional `(sigma_sum_override, sigma_diff_override)` (e.g. Wave 4 H4 dispersion
+    from `deriv_dispersion_model.py`) to price Market-Anchored Set Betting / Number of Sets
+    without duplicating the bisection solver; when omitted, uses exact legacy
+    `(sigma_form, rho_form, epistemic_var)` eigen-rotated dispersion.
+    """
     pt = np.clip(np.atleast_1d(np.asarray(p_match_target, dtype=float)), 1e-4, 1.0 - 1e-4)
     n = len(pt)
     bs = np.clip(np.broadcast_to(np.asarray(base_spw, dtype=float), (n,)), 0.40, 0.80)
@@ -490,6 +532,7 @@ def price_set_betting_from_match_prob(
         pm = _price_tennis_p_match_only(
             mu0 + mid, ev, mu0 - mid, ev,
             best_of=bo, sigma_form=sigma_form, rho_form=rho_form, n_quad=n_quad,
+            sigma_sum_override=sigma_sum_override, sigma_diff_override=sigma_diff_override,
         )
         go_up = pm < p_hi
         lo = np.where(go_up, mid, lo)
@@ -500,4 +543,5 @@ def price_set_betting_from_match_prob(
     return price_tennis_derivatives(
         mu0 + delta, ev, mu0 - delta, ev,
         best_of=bo, sigma_form=sigma_form, rho_form=rho_form, n_quad=n_quad,
+        sigma_sum_override=sigma_sum_override, sigma_diff_override=sigma_diff_override,
     )

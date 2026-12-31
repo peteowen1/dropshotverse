@@ -82,7 +82,8 @@ SURF_IDX = {"hard": 0, "clay": 1, "grass": 2}
 
 WTA_CHALL_QUALI_LEVELS = frozenset({"C", "I", "G", "P", "PM", "W"})
 CHALLENGER_TOURNEY_LEVELS = frozenset({"C", "CH", "CHALL", "CHALLENGER"})
-WTA_LOWER_PRICING_LEVELS = frozenset({"C", "CH", "CHALL", "CHALLENGER", "Q", "QUALI", "QUALIFYING"})
+LOWER_PRICING_LEVELS = frozenset({"C", "CH", "CHALL", "CHALLENGER", "Q", "QUALI", "QUALIFYING"})
+WTA_LOWER_PRICING_LEVELS = LOWER_PRICING_LEVELS
 
 # Strictly causal Online Adaptive Kalman hyperparameters (verified in exp_c & exp_ao27:
 # WTA 125+Quali -0.0428 LL, p=1.9e-7; WTA Main blend -0.00124 LL vs BF Open p=0.045, -0.00095 vs BF Close).
@@ -108,6 +109,17 @@ ELO_ELOLAG_ALPHA = adp.M6_ELOLAG_ALPHA
 WTA_MAIN_KALMAN_BLEND_WEIGHT = 0.08
 WTA_LOWER_KALMAN_BLEND_WEIGHT = 0.70
 WTA_FALLBACK_KALMAN_BLEND_WEIGHT = 0.93
+
+# OOS-verified ATP logit blend weights onto ATP 126k ITF Futures + Challenger Online Kalman (strictly Tune < 2025-07-01):
+#   - ATP Main Tour (r1_l2_lean): alpha=0.00 (cleanly null on Holdout n=1,960: dLL=+0.00001, p=0.926)
+#   - ATP Challengers / Qualifying (r1_l2_lean, tourney_level in C/Q): alpha=0.70 (Tune opt 0.685 vs Elo+Ridge /
+#     0.727 vs Elo on n=6,771; Holdout n=2,615 Close -0.01028 LL p=0.000393 vs Elo+Ridge & -0.01466 p=4.42e-5 vs Elo;
+#     Holdout n=2,227 Balanced Open -0.00990 LL p=0.00105)
+#   - ATP Fallback (ridge_bt_v71 when rich Elo/bundle absent): alpha=0.75 (Tune opt 0.745 on n=6,976; Holdout n=3,530
+#     Close -0.02452 LL p=1.51e-14, n=3,255 Pure Chall -0.02512 p=7.08e-14, n=3,001 Open -0.02271 p=2.58e-11)
+ATP_MAIN_KALMAN_BLEND_WEIGHT = 0.0
+ATP_LOWER_KALMAN_BLEND_WEIGHT = 0.70
+ATP_FALLBACK_KALMAN_BLEND_WEIGHT = 0.75
 
 # Exp A / AO27 ATP-Challenger-only causal fatigue/layoff/decayed-retirement logit adjustment
 # (calibrated strictly on Tune < 2025-07-01; zero effect on Main Tour where p=0.34..0.81
@@ -628,6 +640,7 @@ def compute_kalman_win_logit(
     r2: dict,
     surface: str = "Hard",
     match_date: str | pd.Timestamp | None = None,
+    tour: str | None = None,
 ) -> float | None:
     """Compute exact antisymmetric Online Adaptive Kalman win logit from `kal_mu`/`kal_var`/`kal_surf_*`.
 
@@ -655,7 +668,7 @@ def compute_kalman_win_logit(
         p_out = min(1.20, max(0.015, v_base) + KALMAN_Q_DAY * dt) + KALMAN_Q_MATCH
         if dt <= 0.0:
             return m_base, p_out, sw_base
-        t_k = str(r.get("tour") or "wta").lower()
+        t_k = str(r.get("tour") or tour or "wta").lower()
         ag = _f(r.get("player_age"), float("nan"))
         a_last = ag if math.isfinite(ag) else None
         a_now = (ag + dt / adp.DAYS_PER_YEAR) if math.isfinite(ag) else None
@@ -828,16 +841,29 @@ def price_v7_matchup(
         engine = "ridge_bt_v71"
 
     wta_kal_blend_used = False
-    if t_key == "wta":
-        kal_lgt = compute_kalman_win_logit(r1, r2, surface=s_key, match_date=match_date)
-        if kal_lgt is not None:
-            tl_up = str(tourney_level or "").strip().upper()
+    atp_kal_blend_used = False
+    kal_blend_weight = 0.0
+    if t_key in ("wta", "atp"):
+        tl_up = str(tourney_level or "").strip().upper()
+        if t_key == "wta":
             if engine == "r1_l2_lean":
-                w_k = WTA_LOWER_KALMAN_BLEND_WEIGHT if tl_up in WTA_LOWER_PRICING_LEVELS else WTA_MAIN_KALMAN_BLEND_WEIGHT
+                w_k = WTA_LOWER_KALMAN_BLEND_WEIGHT if tl_up in LOWER_PRICING_LEVELS else WTA_MAIN_KALMAN_BLEND_WEIGHT
             else:
                 w_k = WTA_FALLBACK_KALMAN_BLEND_WEIGHT
-            p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid((1.0 - w_k) * _logit(p_win_1) + w_k * kal_lgt)))
-            wta_kal_blend_used = True
+        else:
+            if engine == "r1_l2_lean":
+                w_k = ATP_LOWER_KALMAN_BLEND_WEIGHT if tl_up in LOWER_PRICING_LEVELS else ATP_MAIN_KALMAN_BLEND_WEIGHT
+            else:
+                w_k = ATP_FALLBACK_KALMAN_BLEND_WEIGHT
+        if w_k > 0.0:
+            kal_lgt = compute_kalman_win_logit(r1, r2, surface=s_key, match_date=match_date, tour=t_key)
+            if kal_lgt is not None:
+                p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid((1.0 - w_k) * _logit(p_win_1) + w_k * kal_lgt)))
+                kal_blend_weight = float(w_k)
+                if t_key == "wta":
+                    wta_kal_blend_used = True
+                else:
+                    atp_kal_blend_used = True
 
     chall_fatigue_shift = compute_challenger_fatigue_logit_shift(
         r1, r2, tour=t_key, tourney_level=tourney_level, match_date=match_date
@@ -866,9 +892,14 @@ def price_v7_matchup(
         "base_layer_applied": bool(bl_applied),
         "base_layer_logit_offset": float(bl_logit_offset),
         "wta_kalman_blend_applied": bool(wta_kal_blend_used),
+        "atp_kalman_blend_applied": bool(atp_kal_blend_used),
+        "kalman_blend_applied": bool(wta_kal_blend_used or atp_kal_blend_used),
+        "kalman_blend_weight": float(kal_blend_weight),
         "challenger_fatigue_logit_shift": float(chall_fatigue_shift),
         "exp_total_games": float(sb["exp_total_games"].iloc[0]),
         "p_tiebreak_match": float(sb["p_tiebreak_match"].iloc[0]),
+        "p_p1_wins_set": float(sb["p_p1_wins_set"].iloc[0]),
+        "p_p2_wins_set": float(sb["p_p2_wins_set"].iloc[0]),
     }
     if int(best_of) == 3:
         p20 = float(sb["p_2_0"].iloc[0])
@@ -878,11 +909,16 @@ def price_v7_matchup(
         out.update({
             "p_2_0": p20, "p_2_1": p21, "p_1_2": p12, "p_0_2": p02,
             "p_straight_sets": p20 + p02,
+            "p_2_sets": float(sb["p_2_sets"].iloc[0]),
+            "p_3_sets": float(sb["p_3_sets"].iloc[0]),
         })
     else:
         for k in ("p_3_0", "p_3_1", "p_3_2", "p_2_3", "p_1_3", "p_0_3"):
             out[k] = float(sb[k].iloc[0])
         out["p_straight_sets"] = float(out["p_3_0"]) + float(out["p_0_3"])
+        out["p_3_sets"] = float(sb["p_3_sets"].iloc[0])
+        out["p_4_sets"] = float(sb["p_4_sets"].iloc[0])
+        out["p_5_sets"] = float(sb["p_5_sets"].iloc[0])
     return out
 
 
