@@ -587,10 +587,17 @@ def main() -> None:
 
     rng = np.random.default_rng(seed_key)
     counts = {u: {s: 0 for s in STAGE_ORDER} for u in field_uids}
+    tbd_wins = 0
     for _ in range(args.sims):
         bracket = random_bracket_with_byes(field_uids, seed_map, n_slots, n_byes, rng)
-        for u, stage in simulate_bracket(bracket, idx, matrices, weakest, rng).items():
+        reached = simulate_bracket(bracket, idx, matrices, weakest, rng)
+        winner_is_entrant = False
+        for u, stage in reached.items():
             counts[u][stage] += 1
+            if stage == "W":
+                winner_is_entrant = True
+        if not winner_is_entrant:
+            tbd_wins += 1
     probs = {}
     for u in field_uids:
         cum, run = {}, 0
@@ -602,8 +609,16 @@ def main() -> None:
     # anchors
     problems = []
     total = sum(probs[u]["W"] for u in field_uids)
-    if abs(total - 1.0) > 1e-6:
-        problems.append(f"title probabilities sum to {total:.4f}")
+    tbd_share = tbd_wins / args.sims
+    if n_tbd == 0:
+        if abs(total - 1.0) > 1e-6:
+            problems.append(f"title probabilities sum to {total:.4f}")
+    else:
+        log(f"TBD placeholders ({n_tbd} slots) title share: {tbd_share:.2%} (entrants sum {total:.4f})")
+        if abs((total + tbd_share) - 1.0) > 1e-6:
+            problems.append(f"entrants + TBD title probabilities sum to {total + tbd_share:.4f}")
+        if tbd_share > 0.25:
+            problems.append(f"TBD placeholders hold {tbd_share:.1%} title probability (>25%)")
     bye_stage = STAGE_ORDER[min(start_idx + 1, len(STAGE_ORDER) - 1)]
     for u, s in seed_map.items():
         if s <= n_byes and probs[u][bye_stage] < 1.0 - 1e-9:
