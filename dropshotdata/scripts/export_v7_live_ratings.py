@@ -586,6 +586,46 @@ def _score_r1_l2_lean(
     return max(1e-4, min(1.0 - 1e-4, _sigmoid(eta))), bl_applied, bl_delta
 
 
+# Strictly causal same-tournament-week court-speed shock parameters (darts#60 transfer, D-71):
+# Prior completed rounds of the exact same (year, tourney_name, surface) predict upcoming match SPW
+# residual with r=+0.2146 (slope=+0.832, n=14,081 ATP Main) & r=+0.2206 (slope=+1.013, n=40,606 Chall);
+# Tune (<2025-07-01) EB-shrunk slope b_wk=+0.637 cuts Locked ATP Main (n=2,158) Total Games CRPS
+# 3.6044 -> 3.6022 (p<1e-4 vs legacy), Indoor SPW RMSE 0.04690 -> 0.04617, and OU22.5 LL -2.7 bps.
+SAME_WEEK_CPI_PRIOR_N = 14.0
+SAME_WEEK_CPI_MIN_MATCHES = 3
+SAME_WEEK_CPI_LOGIT_SLOPE = 0.637
+SAME_WEEK_CPI_MAX_SHIFT = 0.25
+
+
+def compute_same_week_cpi_shock(
+    prior_match_spw_logit_resids: Any,
+    *,
+    k0: float = SAME_WEEK_CPI_PRIOR_N,
+    slope: float = SAME_WEEK_CPI_LOGIT_SLOPE,
+    min_matches: int = SAME_WEEK_CPI_MIN_MATCHES,
+    max_shift: float = SAME_WEEK_CPI_MAX_SHIFT,
+) -> float:
+    """Compute strictly causal EB-shrunk same-tournament-week court-speed SPW logit shift.
+
+    Pass the list/array of `(logit(actual_match_spw) - logit(expected_match_spw))`
+    from strictly prior completed rounds (`round_ord < current_round_ord`) of the exact
+    same event week. Returns `0.0` when fewer than `min_matches` valid residuals exist.
+    """
+    if prior_match_spw_logit_resids is None:
+        return 0.0
+    vals = []
+    for v in prior_match_spw_logit_resids:
+        x = _f(v, float("nan"))
+        if math.isfinite(x):
+            vals.append(x)
+    n_obs = len(vals)
+    if n_obs < int(min_matches):
+        return 0.0
+    raw = float(slope) * (sum(vals) / (float(n_obs) + max(0.0, float(k0))))
+    cap = abs(float(max_shift))
+    return float(max(-cap, min(cap, raw)))
+
+
 def compute_matchup_base_spw(
     r1: dict,
     r2: dict,
@@ -593,14 +633,17 @@ def compute_matchup_base_spw(
     surface: str = "Hard",
     tourney_cpi_spw: float | None = None,
     is_indoor: bool = False,
+    same_week_cpi_logit_shift: float = 0.0,
 ) -> float:
     """Compute exact P1 <-> P2 symmetric matchup-specific `base_spw` for 2D GH Set Betting.
 
     Combines environment speed (`tourney_cpi_spw` if supplied, else `BASE_SPW_BY_TOUR_SURFACE`)
     with ATP matchup-specific Ridge Serve/Return logit shift
     `0.5 * ((rsr_a1 + rsr_as1 + rsr_b2 + rsr_bs2) + (rsr_a2 + rsr_as2 + rsr_b1 + rsr_bs1))`
-    (captures serve-bot tiebreak skew vs clay/return grinder matchups) plus indoor hard bump
-    when tournament CPI is not already provided. Leaves WTA at `w_sr = 0.0` (zero WTA drift).
+    (captures serve-bot tiebreak skew vs clay/return grinder matchups), indoor hard bump
+    when tournament CPI is not already provided, and optional strictly causal
+    `same_week_cpi_logit_shift` from `compute_same_week_cpi_shock()`. Leaves WTA at
+    `w_sr = 0.0` (zero WTA drift).
     """
     t_key = str(tour or "wta").lower()
     s_key = str(surface or "Hard").lower()
@@ -613,9 +656,10 @@ def compute_matchup_base_spw(
     else:
         base_env = BASE_SPW_BY_TOUR_SURFACE.get((t_key, s_key), BASE_SPW_BY_TOUR.get(t_key, 0.600))
 
+    wk_shift = max(-SAME_WEEK_CPI_MAX_SHIFT, min(SAME_WEEK_CPI_MAX_SHIFT, _f(same_week_cpi_logit_shift, 0.0)))
     w_sr = MATCHUP_SR_SPW_WEIGHT_BY_TOUR.get(t_key, 0.0)
     indoor_lgt = ATP_INDOOR_HARD_SPW_LOGIT_BUMP if (t_key == "atp" and s_key == "hard" and bool(is_indoor) and not has_cpi) else 0.0
-    if w_sr == 0.0 and indoor_lgt == 0.0:
+    if w_sr == 0.0 and indoor_lgt == 0.0 and wk_shift == 0.0:
         return float(base_env)
 
     # Model convention in `ridge_tennis_ratings.py`: logit(spw_i_vs_j) = beta_s + (a_i + as_i) - (b_j + bs_j),
@@ -632,7 +676,7 @@ def compute_matchup_base_spw(
     if t_key == "atp" and has_cpi:
         env_key = "hard_indoor" if (s_key == "hard" and bool(is_indoor)) else s_key
         sr_shift -= ATP_SR_SHIFT_CPI_MEAN_BY_ENV.get(env_key, 0.0)
-    return float(max(0.48, min(0.74, _sigmoid(_logit(base_env) + w_sr * sr_shift + indoor_lgt))))
+    return float(max(0.48, min(0.74, _sigmoid(_logit(base_env) + w_sr * sr_shift + indoor_lgt + wk_shift))))
 
 
 def compute_kalman_win_logit(

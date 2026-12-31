@@ -108,12 +108,20 @@ def price_tennis_games_and_handicaps(
     rho_form: float = 0.85,
     n_quad: int = 5,
     n_iter: int = 24,
+    sigma_sum_override: np.ndarray | float | None = None,
+    sigma_diff_override: np.ndarray | float | None = None,
 ) -> pd.DataFrame:
     """Exact discrete 2D GH pricer for Tennis Total Games O/U & Game Handicap.
 
     Match-seeded from any calibrated `p_match_target` (so marginal match odds,
     set betting, total games Over/Under, and game handicap are 100% mutually
     coherent with zero Monte Carlo noise and exact `1e-10` P1 <-> P2 symmetry).
+
+    Pass optional `(sigma_sum_override, sigma_diff_override)` (e.g. Wave 4 H4 dispersion
+    from `deriv_dispersion_model.py`: `atp_bo3=0.2211/0.1814`, `atp_bo5=0.1130/0.1497`,
+    `wta_bo3=0.1795/0.1772`) to price Total Games & Game Handicap with verified Wave 4
+    dispersion (Locked ATP Main n=2,158 TG CRPS 3.6179 -> 3.6044, p=0.0107; Locked
+    Betfair Handicap 6% AU qK +2.70% -> +6.39% / exB +0.63% -> +4.97%).
 
     Sign convention for `handicap_p1`:
       Player 1 covers `handicap_p1` iff `(games_p1 - games_p2) + handicap_p1 > 0`
@@ -134,10 +142,11 @@ def price_tennis_games_and_handicaps(
     p_hi = np.maximum(pt, 1.0 - pt)
     for _ in range(int(n_iter)):
         mid = 0.5 * (lo + hi)
-        pm = price_tennis_derivatives(
+        pm = _price_tennis_p_match_only(
             mu0 + mid, ev, mu0 - mid, ev,
             best_of=bo, sigma_form=sigma_form, rho_form=rho_form, n_quad=n_quad,
-        )["p_match"].values
+            sigma_sum_override=sigma_sum_override, sigma_diff_override=sigma_diff_override,
+        )
         go_up = pm < p_hi
         lo = np.where(go_up, mid, lo)
         hi = np.where(go_up, hi, mid)
@@ -149,11 +158,16 @@ def price_tennis_games_and_handicaps(
     x, w = np.polynomial.hermite.hermgauss(n_quad)
     z = np.sqrt(2.0) * x
     w = w / np.sqrt(np.pi)
-    s1 = np.sqrt(np.maximum(ev + sigma_form ** 2, 1e-9))
-    s2 = s1
-    rho_eff = np.clip(rho_form * (sigma_form ** 2) / np.maximum(s1 * s2, 1e-9), -0.99, 0.99)
-    a_pos = np.sqrt(0.5 * (1.0 + rho_eff))
-    a_neg = np.sqrt(0.5 * (1.0 - rho_eff))
+    use_override = (sigma_sum_override is not None) and (sigma_diff_override is not None)
+    if use_override:
+        sig_sum = np.broadcast_to(np.asarray(sigma_sum_override, dtype=float), (n,))
+        sig_diff = np.broadcast_to(np.asarray(sigma_diff_override, dtype=float), (n,))
+    else:
+        s1 = np.sqrt(np.maximum(ev + sigma_form ** 2, 1e-9))
+        s2 = s1
+        rho_eff = np.clip(rho_form * (sigma_form ** 2) / np.maximum(s1 * s2, 1e-9), -0.99, 0.99)
+        a_pos = np.sqrt(0.5 * (1.0 + rho_eff))
+        a_neg = np.sqrt(0.5 * (1.0 - rho_eff))
 
     # Total games support: 0..65 (len 66); Game margin support: -30..+30 (offset +30, len 61)
     pmf_tot = np.zeros((n, 66), dtype=float)
@@ -163,10 +177,14 @@ def price_tennis_games_and_handicaps(
     for i in range(n_quad):
         for j in range(n_quad):
             wij = w[i] * w[j]
-            z1 = a_pos * z[i] + a_neg * z[j]
-            z2 = a_pos * z[i] - a_neg * z[j]
-            p1 = gh.sigmoid_vec(m1 + s1 * z1)
-            p2 = gh.sigmoid_vec(m2 + s2 * z2)
+            if use_override:
+                p1 = gh.sigmoid_vec(m1 + sig_sum * z[i] + sig_diff * z[j])
+                p2 = gh.sigmoid_vec(m2 + sig_sum * z[i] - sig_diff * z[j])
+            else:
+                z1 = a_pos * z[i] + a_neg * z[j]
+                z2 = a_pos * z[i] - a_neg * z[j]
+                p1 = gh.sigmoid_vec(m1 + s1 * z1)
+                p2 = gh.sigmoid_vec(m2 + s2 * z2)
             h1 = gh.p_game_vec(p1)
             h2 = gh.p_game_vec(p2)
             ptb = gh.p_tiebreak_vec(p1, p2)

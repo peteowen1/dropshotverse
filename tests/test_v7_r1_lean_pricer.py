@@ -613,3 +613,55 @@ def test_derivative_number_of_sets_and_win_a_set_coherence_and_sigma_overrides()
     m5 = ev7.price_v7_matchup(r1, r2, tour="atp", surface="Hard", best_of=5)
     assert abs((m5["p_3_sets"] + m5["p_4_sets"] + m5["p_5_sets"]) - 1.0) < 1e-12
     assert abs(m5["p_p2_wins_set"] - (1.0 - m5["p_3_0"])) < 1e-12
+
+
+def test_games_and_handicaps_sigma_overrides_and_same_week_cpi_shock() -> None:
+    """Wave 4 H4 (sigma_sum, sigma_diff) overrides in Total Games / Handicap & causal same-week CPI shock."""
+    import numpy as np
+    import deriv_dispersion_model as ddm
+    import derivative_markets_gh as dmg
+
+    # 1. Passing legacy BASELINE_SIGMA_SUM / BASELINE_SIGMA_DIFF matches legacy bit-for-bit
+    p_m = np.array([0.74, 0.50, 0.31])
+    tl = np.array([22.5, 22.5, 21.5])
+    hc = np.array([-3.5, -0.5, 3.5])
+    for bo in (3, 5):
+        df_leg = dmg.price_tennis_games_and_handicaps(p_m, total_line=tl, handicap_p1=hc, base_spw=0.642, best_of=bo)
+        df_ovr = dmg.price_tennis_games_and_handicaps(
+            p_m, total_line=tl, handicap_p1=hc, base_spw=0.642, best_of=bo,
+            sigma_sum_override=ddm.BASELINE_SIGMA_SUM,
+            sigma_diff_override=ddm.BASELINE_SIGMA_DIFF,
+        )
+        for col in ("exp_total_games", "sd_total_games", "p_over_games", "exp_game_margin", "sd_game_margin", "p_cover_handicap"):
+            assert np.allclose(df_leg[col], df_ovr[col], atol=1e-12)
+
+    # 2. Exact P1 <-> P2 symmetry under H4 overrides (even Totals, antisymmetric Handicap margin)
+    df_f = dmg.price_tennis_games_and_handicaps(
+        np.array([0.68]), total_line=22.5, handicap_p1=-2.5, base_spw=0.642, best_of=3,
+        sigma_sum_override=0.2211, sigma_diff_override=0.1814,
+    )
+    df_r = dmg.price_tennis_games_and_handicaps(
+        np.array([0.32]), total_line=22.5, handicap_p1=2.5, base_spw=0.642, best_of=3,
+        sigma_sum_override=0.2211, sigma_diff_override=0.1814,
+    )
+    assert np.allclose(df_f["p_over_games"], df_r["p_over_games"], atol=1e-10)
+    assert np.allclose(df_f["exp_total_games"], df_r["exp_total_games"], atol=1e-10)
+    assert np.allclose(df_f["p_cover_handicap"], 1.0 - df_r["p_cover_handicap"], atol=1e-10)
+    assert np.allclose(df_f["exp_game_margin"], -df_r["exp_game_margin"], atol=1e-10)
+
+    # 3. Same-week CPI shock helper: gated by min_matches, EB-shrunk, bounded, NaN-safe, symmetric
+    assert ev7.compute_same_week_cpi_shock(None) == 0.0
+    assert ev7.compute_same_week_cpi_shock([0.20, 0.25]) == 0.0  # < min_matches=3
+    s_fast = ev7.compute_same_week_cpi_shock([0.18, 0.14, float("nan"), 0.22, 0.16])
+    s_slow = ev7.compute_same_week_cpi_shock([-0.18, -0.14, -0.22, -0.16])
+    assert s_fast > 0.0 and abs(s_fast + s_slow) < 1e-12
+    assert ev7.compute_same_week_cpi_shock([5.0, 5.0, 5.0, 5.0]) == ev7.SAME_WEEK_CPI_MAX_SHIFT
+    assert ev7.compute_same_week_cpi_shock([-5.0, -5.0, -5.0, -5.0]) == -ev7.SAME_WEEK_CPI_MAX_SHIFT
+
+    # Default same_week_cpi_logit_shift=0.0 is exact no-op; positive shock lifts base_spw symmetrically
+    r1 = {"rsr_a": 0.10, "rsr_b": -0.05}
+    r2 = {"rsr_a": 0.02, "rsr_b": 0.08}
+    b0 = ev7.compute_matchup_base_spw(r1, r2, tour="atp", surface="Hard")
+    bf = ev7.compute_matchup_base_spw(r1, r2, tour="atp", surface="Hard", same_week_cpi_logit_shift=s_fast)
+    br = ev7.compute_matchup_base_spw(r2, r1, tour="atp", surface="Hard", same_week_cpi_logit_shift=s_fast)
+    assert bf > b0 and abs(bf - br) < 1e-12
