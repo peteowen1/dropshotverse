@@ -466,10 +466,15 @@ def test_wta_lower_tier_and_fallback_kalman_blend_antisymmetry() -> None:
     assert pr_f["p_win_1"] > 0.70  # Driven by WTA ITF Kalman (0.93 weight), not flat 0.50 Ridge
     assert abs((pr_f["p_win_1"] + pr_r["p_win_1"]) - 1.0) < 1e-12
 
-    # ATP fallback must NOT apply WTA Kalman blend
+    # ATP fallback uses ATP_FALLBACK_KALMAN_BLEND_WEIGHT (0.75) with exact antisymmetry (wta flag stays False)
     pr_atp = ev7.price_v7_matchup(r1_fb, r2_fb, tour="atp", surface="Hard", tourney_level="C", match_date="2026-12-08")
+    pr_atp_rev = ev7.price_v7_matchup(r2_fb, r1_fb, tour="atp", surface="Hard", tourney_level="C", match_date="2026-12-08")
     assert pr_atp["wta_kalman_blend_applied"] is False
-    assert abs(pr_atp["p_win_1"] - 0.50) < 1e-9
+    assert pr_atp["atp_kalman_blend_applied"] is True
+    assert pr_atp["kalman_blend_applied"] is True
+    assert abs(pr_atp["kalman_blend_weight"] - ev7.ATP_FALLBACK_KALMAN_BLEND_WEIGHT) < 1e-12
+    assert pr_atp["p_win_1"] > 0.65
+    assert abs((pr_atp["p_win_1"] + pr_atp_rev["p_win_1"]) - 1.0) < 1e-12
 
     # Rich path: WTA 125K ('C') / Quali ('Q') must weight Kalman more strongly than WTA Main ('A')
     r1_rich = _sample_player(1850.0, 0.10, 22.0, 400.0)
@@ -514,3 +519,97 @@ def test_v7_ratings_never_fabricates_days_since_last_21_for_inactive_players(tmp
     assert tbl.loc["wta:202", "days_since_last"] == 365.0
     assert tbl.loc["wta:203", "days_since_last"] == 0.0
     assert tbl.loc["wta:204", "days_since_last"] == 0.0
+
+
+def test_atp_lower_tier_kalman_blend_and_main_tour_noop() -> None:
+    """ATP Challengers/Quali blend 126k ITF Kalman at 0.70 (rich) / 0.75 (fallback); ATP Main Tour stays untouched."""
+    r1_rich = _sample_player(1900.0, 0.15, 23.0, 600.0)
+    r1_rich.update({"tour": "atp", "kal_mu": 1.30, "kal_var": 0.10, "kal_surf_hard": 0.10})
+    r2_rich = _sample_player(1900.0, 0.15, 23.0, 600.0)
+    r2_rich.update({"tour": "atp", "kal_mu": -0.70, "kal_var": 0.10, "kal_surf_hard": -0.10})
+
+    # ATP Main Tour ('A', 'M', 'G'): rich path does NOT apply ATP ITF Kalman (verified null OOS)
+    for lvl in ("A", "M", "G"):
+        p_main = ev7.price_v7_matchup(r1_rich, r2_rich, tour="atp", surface="Hard", tourney_level=lvl, match_date="2026-12-08")
+        if p_main["engine"] == "r1_l2_lean":
+            assert p_main["atp_kalman_blend_applied"] is False
+            assert p_main["kalman_blend_applied"] is False
+            assert p_main["kalman_blend_weight"] == 0.0
+
+    # ATP Lower-Tier ('C', 'Q'): applies ATP_LOWER_KALMAN_BLEND_WEIGHT (0.70) with exact antisymmetry
+    for lvl in ("C", "Q"):
+        p_ab = ev7.price_v7_matchup(r1_rich, r2_rich, tour="atp", surface="Hard", tourney_level=lvl, match_date="2026-12-08")
+        p_ba = ev7.price_v7_matchup(r2_rich, r1_rich, tour="atp", surface="Hard", tourney_level=lvl, match_date="2026-12-08")
+        assert p_ab["atp_kalman_blend_applied"] is True
+        assert p_ab["wta_kalman_blend_applied"] is False
+        assert p_ab["kalman_blend_applied"] is True
+        expected_w = ev7.ATP_LOWER_KALMAN_BLEND_WEIGHT if p_ab["engine"] == "r1_l2_lean" else ev7.ATP_FALLBACK_KALMAN_BLEND_WEIGHT
+        assert abs(p_ab["kalman_blend_weight"] - expected_w) < 1e-12
+        assert p_ab["p_win_1"] > 0.65
+        assert abs((p_ab["p_win_1"] + p_ba["p_win_1"]) - 1.0) < 1e-12
+
+    # Fallback dicts WITHOUT kal_mu stay an exact no-op (backward compatibility)
+    r_nokal = {"ridge_bt_overall": 0.1, "ridge_bt_hard": 0.0, "ridge_bt_fast_delta": 0.0, "ridge_bt_var": 0.05}
+    p_nk = ev7.price_v7_matchup(r_nokal, r_nokal, tour="atp", surface="Hard", tourney_level="C", match_date="2026-12-08")
+    assert p_nk["atp_kalman_blend_applied"] is False
+    assert p_nk["kalman_blend_applied"] is False
+    assert abs(p_nk["p_win_1"] - 0.50) < 1e-12
+
+
+def test_derivative_number_of_sets_and_win_a_set_coherence_and_sigma_overrides() -> None:
+    """Coherent Number-of-Sets / Win-a-Set columns & optional (sigma_sum, sigma_diff) overrides in 2D-GH."""
+    import numpy as np
+    import deriv_dispersion_model as ddm
+    import derivative_markets_gh as dmg
+
+    # 1. Bo3 & Bo5 coherence, even symmetry for Number of Sets, swap symmetry for Win-a-Set
+    for bo in (3, 5):
+        df_f = dmg.price_set_betting_from_match_prob(np.array([0.68, 0.50]), base_spw=0.64, best_of=bo)
+        df_r = dmg.price_set_betting_from_match_prob(np.array([0.32, 0.50]), base_spw=0.64, best_of=bo)
+        if bo == 3:
+            assert np.allclose(df_f["p_2_sets"] + df_f["p_3_sets"], 1.0, atol=1e-12)
+            assert np.allclose(df_f["p_4_sets"], 0.0, atol=1e-12)
+            assert np.allclose(df_f["p_5_sets"], 0.0, atol=1e-12)
+            assert np.allclose(df_f["p_2_sets"], df_r["p_2_sets"], atol=1e-12)
+            assert np.allclose(df_f["p_3_sets"], df_r["p_3_sets"], atol=1e-12)
+        else:
+            assert np.allclose(df_f["p_3_sets"] + df_f["p_4_sets"] + df_f["p_5_sets"], 1.0, atol=1e-12)
+            assert np.allclose(df_f["p_2_sets"], 0.0, atol=1e-12)
+            assert np.allclose(df_f["p_3_sets"], df_r["p_3_sets"], atol=1e-12)
+            assert np.allclose(df_f["p_4_sets"], df_r["p_4_sets"], atol=1e-12)
+            assert np.allclose(df_f["p_5_sets"], df_r["p_5_sets"], atol=1e-12)
+        assert np.allclose(df_f["p_p1_wins_set"], df_r["p_p2_wins_set"], atol=1e-12)
+        assert np.allclose(df_f["p_p2_wins_set"], df_r["p_p1_wins_set"], atol=1e-12)
+
+    # 2. Passing legacy BASELINE_SIGMA_SUM / BASELINE_SIGMA_DIFF matches legacy (sigma_form, rho_form) bit-for-bit
+    df_leg = dmg.price_set_betting_from_match_prob(np.array([0.72, 0.41]), base_spw=0.635, best_of=3)
+    df_ovr = dmg.price_set_betting_from_match_prob(
+        np.array([0.72, 0.41]),
+        base_spw=0.635,
+        best_of=3,
+        sigma_sum_override=ddm.BASELINE_SIGMA_SUM,
+        sigma_diff_override=ddm.BASELINE_SIGMA_DIFF,
+    )
+    for col in ("p_match", "p_2_0", "p_2_1", "p_1_2", "p_0_2", "p_2_sets", "p_3_sets", "p_p1_wins_set", "p_p2_wins_set"):
+        assert np.allclose(df_leg[col], df_ovr[col], atol=1e-12)
+
+    # 3. Higher sigma_diff (H4 Bo3) increases straight-sets (p_2_sets) monotonically at identical p_match
+    df_leg_62 = dmg.price_set_betting_from_match_prob(np.array([0.62]), base_spw=0.635, best_of=3)
+    df_h4 = dmg.price_set_betting_from_match_prob(
+        np.array([0.62]),
+        base_spw=0.635,
+        best_of=3,
+        sigma_sum_override=0.221,
+        sigma_diff_override=0.181,
+    )
+    assert float(df_h4["p_2_sets"].iloc[0]) > float(df_leg_62["p_2_sets"].iloc[0]) + 0.005
+
+    # 4. price_v7_matchup exposes coherent p_2_sets/p_3_sets/p_p1_wins_set/p_p2_wins_set
+    r1 = _sample_player(2050.0, 0.30, 24.0, 2200.0)
+    r2 = _sample_player(1950.0, 0.10, 25.0, 1200.0)
+    m3 = ev7.price_v7_matchup(r1, r2, tour="atp", surface="Hard", best_of=3)
+    assert abs((m3["p_2_sets"] + m3["p_3_sets"]) - 1.0) < 1e-12
+    assert abs(m3["p_p1_wins_set"] - (1.0 - m3["p_0_2"])) < 1e-12
+    m5 = ev7.price_v7_matchup(r1, r2, tour="atp", surface="Hard", best_of=5)
+    assert abs((m5["p_3_sets"] + m5["p_4_sets"] + m5["p_5_sets"]) - 1.0) < 1e-12
+    assert abs(m5["p_p2_wins_set"] - (1.0 - m5["p_3_0"])) < 1e-12
