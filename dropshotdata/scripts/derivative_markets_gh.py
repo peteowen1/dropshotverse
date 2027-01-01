@@ -97,6 +97,26 @@ def _conv_batch(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return out
 
 
+_GH_1D_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _gh_1d_grid(n_quad: int) -> tuple[np.ndarray, np.ndarray]:
+    cached = _GH_1D_CACHE.get(n_quad)
+    if cached is not None:
+        return cached
+    x, w = np.polynomial.hermite.hermgauss(n_quad)
+    res = (np.sqrt(2.0) * x, w / np.sqrt(np.pi))
+    _GH_1D_CACHE[n_quad] = res
+    return res
+
+
+def _apply_hold_logit_shift(h: np.ndarray, hold_shift: np.ndarray | None) -> np.ndarray:
+    if hold_shift is None:
+        return h
+    hc = np.clip(h, 1e-6, 1.0 - 1e-6)
+    return gh.sigmoid_vec(np.log(hc / (1.0 - hc)) + hold_shift)
+
+
 def price_tennis_games_and_handicaps(
     p_match_target: np.ndarray | float,
     total_line: np.ndarray | float = 22.5,
@@ -110,6 +130,8 @@ def price_tennis_games_and_handicaps(
     n_iter: int = 24,
     sigma_sum_override: np.ndarray | float | None = None,
     sigma_diff_override: np.ndarray | float | None = None,
+    sigma_diff_set_override: np.ndarray | float | None = None,
+    hold_shift_override: np.ndarray | float | None = None,
 ) -> pd.DataFrame:
     """Exact discrete 2D GH pricer for Tennis Total Games O/U & Game Handicap.
 
@@ -146,6 +168,7 @@ def price_tennis_games_and_handicaps(
             mu0 + mid, ev, mu0 - mid, ev,
             best_of=bo, sigma_form=sigma_form, rho_form=rho_form, n_quad=n_quad,
             sigma_sum_override=sigma_sum_override, sigma_diff_override=sigma_diff_override,
+            sigma_diff_set_override=sigma_diff_set_override, hold_shift_override=hold_shift_override,
         )
         go_up = pm < p_hi
         lo = np.where(go_up, mid, lo)
@@ -169,6 +192,19 @@ def price_tennis_games_and_handicaps(
         a_pos = np.sqrt(0.5 * (1.0 + rho_eff))
         a_neg = np.sqrt(0.5 * (1.0 - rho_eff))
 
+    sig_diff_set = (
+        np.broadcast_to(np.asarray(sigma_diff_set_override, dtype=float), (n,))
+        if sigma_diff_set_override is not None
+        else None
+    )
+    has_set_disp = sig_diff_set is not None and bool(np.any(sig_diff_set > 1e-9))
+    zs_set, ws_set = _gh_1d_grid(3) if has_set_disp else (np.array([0.0]), np.array([1.0]))
+    hold_shift = (
+        np.broadcast_to(np.asarray(hold_shift_override, dtype=float), (n,))
+        if (hold_shift_override is not None and bool(np.any(np.abs(np.asarray(hold_shift_override, dtype=float)) > 1e-9)))
+        else None
+    )
+
     # Total games support: 0..65 (len 66); Game margin support: -30..+30 (offset +30, len 61)
     pmf_tot = np.zeros((n, 66), dtype=float)
     pmf_mrg = np.zeros((n, 61), dtype=float)
@@ -178,18 +214,38 @@ def price_tennis_games_and_handicaps(
         for j in range(n_quad):
             wij = w[i] * w[j]
             if use_override:
-                p1 = gh.sigmoid_vec(m1 + sig_sum * z[i] + sig_diff * z[j])
-                p2 = gh.sigmoid_vec(m2 + sig_sum * z[i] - sig_diff * z[j])
+                l1_base = m1 + sig_sum * z[i] + sig_diff * z[j]
+                l2_base = m2 + sig_sum * z[i] - sig_diff * z[j]
             else:
                 z1 = a_pos * z[i] + a_neg * z[j]
                 z2 = a_pos * z[i] - a_neg * z[j]
-                p1 = gh.sigmoid_vec(m1 + s1 * z1)
-                p2 = gh.sigmoid_vec(m2 + s2 * z2)
-            h1 = gh.p_game_vec(p1)
-            h2 = gh.p_game_vec(p2)
-            ptb = gh.p_tiebreak_vec(p1, p2)
+                l1_base = m1 + s1 * z1
+                l2_base = m2 + s2 * z2
 
-            wt, lt, wm, lm = _set_score_pmf_vec(h1, h2, ptb)
+            if has_set_disp:
+                wt = np.zeros((n, 14), dtype=float)
+                lt = np.zeros((n, 14), dtype=float)
+                wm = np.zeros((n, 13), dtype=float)
+                lm = np.zeros((n, 13), dtype=float)
+                for k in range(len(zs_set)):
+                    dz = sig_diff_set * zs_set[k]
+                    p1 = gh.sigmoid_vec(l1_base + dz)
+                    p2 = gh.sigmoid_vec(l2_base - dz)
+                    h1 = _apply_hold_logit_shift(gh.p_game_vec(p1), hold_shift)
+                    h2 = _apply_hold_logit_shift(gh.p_game_vec(p2), hold_shift)
+                    ptb = gh.p_tiebreak_vec(p1, p2)
+                    wtk, ltk, wmk, lmk = _set_score_pmf_vec(h1, h2, ptb)
+                    wt += ws_set[k] * wtk
+                    lt += ws_set[k] * ltk
+                    wm += ws_set[k] * wmk
+                    lm += ws_set[k] * lmk
+            else:
+                p1 = gh.sigmoid_vec(l1_base)
+                p2 = gh.sigmoid_vec(l2_base)
+                h1 = _apply_hold_logit_shift(gh.p_game_vec(p1), hold_shift)
+                h2 = _apply_hold_logit_shift(gh.p_game_vec(p2), hold_shift)
+                ptb = gh.p_tiebreak_vec(p1, p2)
+                wt, lt, wm, lm = _set_score_pmf_vec(h1, h2, ptb)
 
             # Convolve 2 sets (len 27 for tot, 25 for mrg) and 3 sets (len 40 for tot, 37 for mrg)
             wt2 = _conv_batch(wt, wt)
@@ -370,6 +426,8 @@ def _price_tennis_p_match_only(
     n_quad: int = 5,
     sigma_sum_override: np.ndarray | float | None = None,
     sigma_diff_override: np.ndarray | float | None = None,
+    sigma_diff_set_override: np.ndarray | float | None = None,
+    hold_shift_override: np.ndarray | float | None = None,
 ) -> np.ndarray:
     m1 = np.atleast_1d(np.asarray(d1_mean, dtype=float))
     v1 = np.atleast_1d(np.asarray(d1_var, dtype=float))
@@ -383,8 +441,8 @@ def _price_tennis_p_match_only(
     if sigma_sum_override is not None and sigma_diff_override is not None:
         sig_sum = np.broadcast_to(np.asarray(sigma_sum_override, dtype=float), (n,))
         sig_diff = np.broadcast_to(np.asarray(sigma_diff_override, dtype=float), (n,))
-        p1 = gh.sigmoid_vec((m1[:, None] + sig_sum[:, None] * zi[None, :] + sig_diff[:, None] * zj[None, :]).ravel())
-        p2 = gh.sigmoid_vec((m2[:, None] + sig_sum[:, None] * zi[None, :] - sig_diff[:, None] * zj[None, :]).ravel())
+        l1_2d = m1[:, None] + sig_sum[:, None] * zi[None, :] + sig_diff[:, None] * zj[None, :]
+        l2_2d = m2[:, None] + sig_sum[:, None] * zi[None, :] - sig_diff[:, None] * zj[None, :]
     else:
         s1 = np.sqrt(np.maximum(v1 + sigma_form ** 2, 1e-9))
         s2 = np.sqrt(np.maximum(v2 + sigma_form ** 2, 1e-9))
@@ -392,13 +450,42 @@ def _price_tennis_p_match_only(
         a_pos = np.sqrt(0.5 * (1.0 + rho_eff))
         a_neg = np.sqrt(0.5 * (1.0 - rho_eff))
 
-        p1 = gh.sigmoid_vec((m1[:, None] + s1[:, None] * (a_pos[:, None] * zi[None, :] + a_neg[:, None] * zj[None, :])).ravel())
-        p2 = gh.sigmoid_vec((m2[:, None] + s2[:, None] * (a_pos[:, None] * zi[None, :] - a_neg[:, None] * zj[None, :])).ravel())
-    h1 = gh.p_game_vec(p1)
-    h2 = gh.p_game_vec(p2)
-    p_tb_win = gh.p_tiebreak_vec(p1, p2)
-    p_s1_notb, p_tb_set, _ = _set_dist_vec(h1, h2)
-    ps = np.clip(p_s1_notb + p_tb_set * p_tb_win, 0.0, 1.0).reshape(n, q)
+        l1_2d = m1[:, None] + s1[:, None] * (a_pos[:, None] * zi[None, :] + a_neg[:, None] * zj[None, :])
+        l2_2d = m2[:, None] + s2[:, None] * (a_pos[:, None] * zi[None, :] - a_neg[:, None] * zj[None, :])
+
+    sig_diff_set = (
+        np.broadcast_to(np.asarray(sigma_diff_set_override, dtype=float), (n,))
+        if sigma_diff_set_override is not None
+        else None
+    )
+    has_set_disp = sig_diff_set is not None and bool(np.any(sig_diff_set > 1e-9))
+    hold_shift_flat = (
+        np.repeat(np.broadcast_to(np.asarray(hold_shift_override, dtype=float), (n,)), q)
+        if (hold_shift_override is not None and bool(np.any(np.abs(np.asarray(hold_shift_override, dtype=float)) > 1e-9)))
+        else None
+    )
+
+    if has_set_disp:
+        zs_set, ws_set = _gh_1d_grid(3)
+        ps = np.zeros((n, q), dtype=float)
+        sds_2d = sig_diff_set[:, None]
+        for k in range(len(zs_set)):
+            dz = sds_2d * zs_set[k]
+            p1 = gh.sigmoid_vec((l1_2d + dz).ravel())
+            p2 = gh.sigmoid_vec((l2_2d - dz).ravel())
+            h1 = _apply_hold_logit_shift(gh.p_game_vec(p1), hold_shift_flat)
+            h2 = _apply_hold_logit_shift(gh.p_game_vec(p2), hold_shift_flat)
+            p_tb_win = gh.p_tiebreak_vec(p1, p2)
+            p_s1_notb, p_tb_set, _ = _set_dist_vec(h1, h2)
+            ps += ws_set[k] * np.clip(p_s1_notb + p_tb_set * p_tb_win, 0.0, 1.0).reshape(n, q)
+    else:
+        p1 = gh.sigmoid_vec(l1_2d.ravel())
+        p2 = gh.sigmoid_vec(l2_2d.ravel())
+        h1 = _apply_hold_logit_shift(gh.p_game_vec(p1), hold_shift_flat)
+        h2 = _apply_hold_logit_shift(gh.p_game_vec(p2), hold_shift_flat)
+        p_tb_win = gh.p_tiebreak_vec(p1, p2)
+        p_s1_notb, p_tb_set, _ = _set_dist_vec(h1, h2)
+        ps = np.clip(p_s1_notb + p_tb_set * p_tb_win, 0.0, 1.0).reshape(n, q)
     qs = 1.0 - ps
     pm3 = (ps ** 2) * (1.0 + 2.0 * qs)
     pm5 = (ps ** 3) * (1.0 + 3.0 * qs + 6.0 * (qs ** 2))
@@ -416,6 +503,8 @@ def price_tennis_derivatives(
     n_quad: int = 5,
     sigma_sum_override: np.ndarray | float | None = None,
     sigma_diff_override: np.ndarray | float | None = None,
+    sigma_diff_set_override: np.ndarray | float | None = None,
+    hold_shift_override: np.ndarray | float | None = None,
 ) -> pd.DataFrame:
     """Price coherent Tennis Match Odds + Set Betting + Number of Sets + Win-a-Set + Tiebreak + Total Games."""
     m1 = np.atleast_1d(np.asarray(d1_mean, dtype=float))
@@ -430,8 +519,8 @@ def price_tennis_derivatives(
     if sigma_sum_override is not None and sigma_diff_override is not None:
         sig_sum = np.broadcast_to(np.asarray(sigma_sum_override, dtype=float), (n,))
         sig_diff = np.broadcast_to(np.asarray(sigma_diff_override, dtype=float), (n,))
-        p1 = gh.sigmoid_vec((m1[:, None] + sig_sum[:, None] * zi[None, :] + sig_diff[:, None] * zj[None, :]).ravel())
-        p2 = gh.sigmoid_vec((m2[:, None] + sig_sum[:, None] * zi[None, :] - sig_diff[:, None] * zj[None, :]).ravel())
+        l1_2d = m1[:, None] + sig_sum[:, None] * zi[None, :] + sig_diff[:, None] * zj[None, :]
+        l2_2d = m2[:, None] + sig_sum[:, None] * zi[None, :] - sig_diff[:, None] * zj[None, :]
     else:
         s1 = np.sqrt(np.maximum(v1 + sigma_form ** 2, 1e-9))
         s2 = np.sqrt(np.maximum(v2 + sigma_form ** 2, 1e-9))
@@ -439,16 +528,49 @@ def price_tennis_derivatives(
         a_pos = np.sqrt(0.5 * (1.0 + rho_eff))
         a_neg = np.sqrt(0.5 * (1.0 - rho_eff))
 
-        p1 = gh.sigmoid_vec((m1[:, None] + s1[:, None] * (a_pos[:, None] * zi[None, :] + a_neg[:, None] * zj[None, :])).ravel())
-        p2 = gh.sigmoid_vec((m2[:, None] + s2[:, None] * (a_pos[:, None] * zi[None, :] - a_neg[:, None] * zj[None, :])).ravel())
-    h1 = gh.p_game_vec(p1)
-    h2 = gh.p_game_vec(p2)
-    p_tb_win = gh.p_tiebreak_vec(p1, p2)
-    p_s1_notb, p_tb_set, eg_set = _set_dist_vec(h1, h2)
-    ps = np.clip(p_s1_notb + p_tb_set * p_tb_win, 0.0, 1.0).reshape(n, q)
+        l1_2d = m1[:, None] + s1[:, None] * (a_pos[:, None] * zi[None, :] + a_neg[:, None] * zj[None, :])
+        l2_2d = m2[:, None] + s2[:, None] * (a_pos[:, None] * zi[None, :] - a_neg[:, None] * zj[None, :])
+
+    sig_diff_set = (
+        np.broadcast_to(np.asarray(sigma_diff_set_override, dtype=float), (n,))
+        if sigma_diff_set_override is not None
+        else None
+    )
+    has_set_disp = sig_diff_set is not None and bool(np.any(sig_diff_set > 1e-9))
+    hold_shift_flat = (
+        np.repeat(np.broadcast_to(np.asarray(hold_shift_override, dtype=float), (n,)), q)
+        if (hold_shift_override is not None and bool(np.any(np.abs(np.asarray(hold_shift_override, dtype=float)) > 1e-9)))
+        else None
+    )
+
+    if has_set_disp:
+        zs_set, ws_set = _gh_1d_grid(3)
+        ps = np.zeros((n, q), dtype=float)
+        p_tb_set_2d = np.zeros((n, q), dtype=float)
+        eg_set_2d = np.zeros((n, q), dtype=float)
+        sds_2d = sig_diff_set[:, None]
+        for k in range(len(zs_set)):
+            dz = sds_2d * zs_set[k]
+            p1 = gh.sigmoid_vec((l1_2d + dz).ravel())
+            p2 = gh.sigmoid_vec((l2_2d - dz).ravel())
+            h1 = _apply_hold_logit_shift(gh.p_game_vec(p1), hold_shift_flat)
+            h2 = _apply_hold_logit_shift(gh.p_game_vec(p2), hold_shift_flat)
+            p_tb_win = gh.p_tiebreak_vec(p1, p2)
+            p_s1_notb, p_tb_set, eg_set = _set_dist_vec(h1, h2)
+            ps += ws_set[k] * np.clip(p_s1_notb + p_tb_set * p_tb_win, 0.0, 1.0).reshape(n, q)
+            p_tb_set_2d += ws_set[k] * p_tb_set.reshape(n, q)
+            eg_set_2d += ws_set[k] * eg_set.reshape(n, q)
+    else:
+        p1 = gh.sigmoid_vec(l1_2d.ravel())
+        p2 = gh.sigmoid_vec(l2_2d.ravel())
+        h1 = _apply_hold_logit_shift(gh.p_game_vec(p1), hold_shift_flat)
+        h2 = _apply_hold_logit_shift(gh.p_game_vec(p2), hold_shift_flat)
+        p_tb_win = gh.p_tiebreak_vec(p1, p2)
+        p_s1_notb, p_tb_set, eg_set = _set_dist_vec(h1, h2)
+        ps = np.clip(p_s1_notb + p_tb_set * p_tb_win, 0.0, 1.0).reshape(n, q)
+        p_tb_set_2d = p_tb_set.reshape(n, q)
+        eg_set_2d = eg_set.reshape(n, q)
     qs = 1.0 - ps
-    p_tb_set_2d = p_tb_set.reshape(n, q)
-    eg_set_2d = eg_set.reshape(n, q)
 
     p20 = ps ** 2
     p21 = 2.0 * p20 * qs
@@ -527,13 +649,14 @@ def price_set_betting_from_match_prob(
     n_iter: int = 24,
     sigma_sum_override: np.ndarray | float | None = None,
     sigma_diff_override: np.ndarray | float | None = None,
+    sigma_diff_set_override: np.ndarray | float | None = None,
+    hold_shift_override: np.ndarray | float | None = None,
 ) -> pd.DataFrame:
-    """Seed exact 2D GH derivative markets from any calibrated Match Odds probability.
+    """Seed exact 2D/2-Level GH derivative markets from any calibrated Match Odds probability.
 
-    Pass optional `(sigma_sum_override, sigma_diff_override)` (e.g. Wave 4 H4 dispersion
-    from `deriv_dispersion_model.py`) to price Market-Anchored Set Betting / Number of Sets
-    without duplicating the bisection solver; when omitted, uses exact legacy
-    `(sigma_form, rho_form, epistemic_var)` eigen-rotated dispersion.
+    Pass optional `(sigma_sum_override, sigma_diff_override, sigma_diff_set_override, hold_shift_override)`
+    to price Market-Anchored Set Betting / Number of Sets without duplicating the bisection solver;
+    when omitted, uses exact legacy `(sigma_form, rho_form, epistemic_var)` eigen-rotated dispersion.
     """
     pt = np.clip(np.atleast_1d(np.asarray(p_match_target, dtype=float)), 1e-4, 1.0 - 1e-4)
     n = len(pt)
@@ -551,6 +674,7 @@ def price_set_betting_from_match_prob(
             mu0 + mid, ev, mu0 - mid, ev,
             best_of=bo, sigma_form=sigma_form, rho_form=rho_form, n_quad=n_quad,
             sigma_sum_override=sigma_sum_override, sigma_diff_override=sigma_diff_override,
+            sigma_diff_set_override=sigma_diff_set_override, hold_shift_override=hold_shift_override,
         )
         go_up = pm < p_hi
         lo = np.where(go_up, mid, lo)
@@ -562,4 +686,5 @@ def price_set_betting_from_match_prob(
         mu0 + delta, ev, mu0 - delta, ev,
         best_of=bo, sigma_form=sigma_form, rho_form=rho_form, n_quad=n_quad,
         sigma_sum_override=sigma_sum_override, sigma_diff_override=sigma_diff_override,
+        sigma_diff_set_override=sigma_diff_set_override, hold_shift_override=hold_shift_override,
     )
