@@ -3,7 +3,10 @@
 > Living queue. Sessions update this when they finish work (rule in `C:\dev\CLAUDE.md`).
 > Decision log: [DECISIONS.md](DECISIONS.md) · Vault map: [HOME.md](HOME.md) ·
 > Rolled-off narrative: [backlog/](backlog/)
-> Last updated: **2026-12-31.**
+> Last updated: **2027-01-01.**
+>
+> **Session update (2027-01-01, D-72):**
+> - **Shipped Native 2-Level Hierarchical Set Dispersion (`sigma_diff_set_override`) & Hold Clutch (`hold_shift_override`) in `derivative_markets_gh.py` (`tests/test_2level_set_dispersion.py`):** Exact 3-node inner set Gauss-Hermite integration (`0.00e+00` drift when `0.0`/`None`; `< 1e-12` P1<->P2 swap symmetry when `> 0`). Strictly Pareto-dominant to enable on **ATP Clay only** (`ATP_Clay_Bo3: [0.20, 0.140, 0.060]`, `ATP_Clay_Bo5: [0.140, 0.130, 0.080]`): lifts Locked Betfair **ATP Clay Game Handicap (`n=160`) `+39.85% -> +48.43%` (`-2%` spread `+44.58% -> +56.42%`, Roland Garros Bo5 `+37.46% -> +63.12%`)** and cuts **Roland Garros Bo5 Totals by `-119 bps`**, while keeping Hard/Grass/Indoor/WTA at `sigma_diff_set = 0.0` (preserving `LIVE_ELIGIBLE Totals` at `+16.79%`). Wired live alongside same-week `wk_shock` in `C:\dev\betting`.
 >
 > **Session update (2026-12-31, D-71):**
 > - **Post-`D-69` Indoor Hard Handicap & Totals audit (`betfair_tennis_totals_hc_2024_2026.parquet`, `eval_betfair_kelly.py` `2%`/`6%` AU):** Keep Indoor Hard **BLOCKED** in `C:\dev\betting` Auto-Slate for BOTH Handicap (`LOCKED n=81`: `dLL=+0.00671`, `6%qK=-48.41% exB=-72.39%`; `TUNE n=41`: `-59.81%`) and Totals (`LOCKED n=60`: `dLL=+0.01257 p=0.949`, `2%qK=-15.14%`, `6%qK=+7.62% exB=-5.44%`; `TUNE n=24`: `-96.65%`). Also flag `Chall+125 HANDICAP` (`LOCKED n=146`: `6%qK=-22.77% exB=-36.50%`). Outdoor Hard (`+18.6%` Totals / `+9.5%` HC) & Bo5 Slams (`+28.3%` Totals / `+27.0%` HC) stay strong at `6%` AU.
