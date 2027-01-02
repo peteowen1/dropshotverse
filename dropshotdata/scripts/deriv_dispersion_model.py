@@ -90,6 +90,15 @@ DEFAULT_MARKET_ANCHORED_GROUPS: dict[str, dict[str, float]] = {
         "sigma_sum": 0.22112129473329423,
         "sigma_diff": 0.1660,
     },
+    # D-78: ATP Main Indoor Hard MA dispersion (fit <= 2024; 3.5-yr Betfair Indoor Totals n=97
+    # +17.4 bps / 6%qK -3.11% -> -51.1 bps / 6%qK +10.54%, 2%qK +15.34%; Indoor HC n=155 -153.3 bps,
+    # Locked 2025-26 n=70 -166.9 bps / 6%qK +39.63%).
+    "atp_bo3_indoor_hard": {
+        "log_sigma_sum": math.log(0.2280),
+        "log_sigma_diff": math.log(0.2104),
+        "sigma_sum": 0.2280,
+        "sigma_diff": 0.2104,
+    },
     "atp_bo5": {
         "log_sigma_sum": math.log(0.113037674751252),
         "log_sigma_diff": math.log(0.1341),
@@ -113,6 +122,97 @@ DEFAULT_MARKET_ANCHORED_GROUPS: dict[str, dict[str, float]] = {
         "log_sigma_diff": math.log(0.17715863972547005),
         "sigma_sum": 0.17951084435661838,
         "sigma_diff": 0.17715863972547005,
+    },
+}
+
+# D-78: Tier-specific dispersion baselines (fit strictly <= 2024 on 42,601 ATP Challenger scorelines;
+# Locked 2025-2026 n=17,490: Joint -26.0 bps t=-12.11, TG CRPS 3.3668 -> 3.3077, HC-2.5 -6.3 bps).
+DEFAULT_TIER_GROUPS: dict[str, dict[str, float]] = {
+    "atp_challenger_bo3": {
+        "log_sigma_sum": math.log(0.1654),
+        "log_sigma_diff": math.log(0.2284),
+        "sigma_sum": 0.1654,
+        "sigma_diff": 0.2284,
+    },
+}
+
+# D-78: Strictly pre-holdout (<= 2024) Challenger & WTA lower-tier empirical base_spw by surface.
+# Challengers have -1.6 to -2.4 pp lower hold rates than Main Tour (hard 0.6243 vs 0.6420,
+# clay 0.5941 vs 0.6180, grass 0.6528 vs 0.6690).
+BASE_SPW_BY_TOUR_SURFACE_CHALLENGER: dict[tuple[str, str], float] = {
+    ("atp", "clay"): 0.5941,
+    ("atp", "hard"): 0.6243,
+    ("atp", "grass"): 0.6528,
+    ("wta", "clay"): 0.5378,
+    ("wta", "hard"): 0.5586,
+    ("wta", "grass"): 0.5754,
+}
+
+# D-78: Empirical-Bayes venue SPW priors (fit strictly <= 2024, shrink k=30-40) for Indoor Hard
+# and Clay venues (Locked 2025-2026 Indoor SPW RMSE 0.05251 -> 0.05077; Betfair Clay Totals
+# n=120 -56.3 -> -101.1 bps, 6%qK +72.13%).
+DEFAULT_INDOOR_HARD_VENUE_SPW: dict[str, float] = {
+    "atp_finals": 0.6675,
+    "dallas": 0.6639,
+    "basel": 0.6557,
+    "vienna": 0.6541,
+    "almaty": 0.6522,
+    "paris": 0.6503,
+    "antwerp": 0.6497,
+    "marseille": 0.6494,
+    "belgrade": 0.6492,
+    "metz": 0.6484,
+    "sofia": 0.6438,
+    "stockholm": 0.6410,
+    "rotterdam": 0.6404,
+    "montpellier": 0.6371,
+}
+
+DEFAULT_CLAY_VENUE_SPW: dict[str, dict[str, float]] = {
+    "atp": {
+        "caja magica": 0.6405,
+        "madrid": 0.6405,
+        "roy emerson arena": 0.6368,
+        "gstaad": 0.6368,
+        "kitzbuhel": 0.6227,
+        "foro italico": 0.6212,
+        "rome": 0.6212,
+        "am rothenbaum": 0.6172,
+        "hamburg": 0.6172,
+        "roland garros": 0.6136,
+        "french open": 0.6136,
+        "monte-carlo": 0.6046,
+        "monte carlo": 0.6046,
+    },
+    "wta": {
+        "caja magica": 0.5647,
+        "madrid": 0.5647,
+        "foro italico": 0.5513,
+        "rome": 0.5513,
+        "roland garros": 0.5494,
+        "french open": 0.5494,
+        "am rothenbaum": 0.5473,
+        "hamburg": 0.5473,
+        "bogota": 0.5349,
+    },
+}
+
+DEFAULT_CLAY_WEATHER_SPW_WEIGHTS: dict[str, dict[str, float]] = {
+    "atp": {
+        "carry_index_c": -0.0010,
+        "temp_max_c_10": 0.0054,
+        "humidity_c_20": 0.0006,
+        "rain_3d_log1p": 0.0009,
+        "wind_max_kmh_10": -0.0029,
+        "wet_ball_index": -0.0028,
+    },
+    "wta": {
+        "carry_index_c": -0.0026,
+        "temp_max_c_10": 0.0004,
+        "humidity_c_20": -0.0040,
+        "rain_3d_log1p": 0.0028,
+        "wind_max_kmh_10": -0.0052,
+        "wet_ball_index": -0.0016,
     },
 }
 
@@ -1367,6 +1467,11 @@ def _assemble_model_json(
         "groups": fit_full["groups"],
         "surface_groups": {k: dict(v) for k, v in DEFAULT_SURFACE_GROUPS.items()},
         "market_anchored_groups": {k: dict(v) for k, v in DEFAULT_MARKET_ANCHORED_GROUPS.items()},
+        "tier_groups": {k: dict(v) for k, v in DEFAULT_TIER_GROUPS.items()},
+        "base_spw_challenger": {f"{t}_{s}": float(v) for (t, s), v in BASE_SPW_BY_TOUR_SURFACE_CHALLENGER.items()},
+        "indoor_hard_venue_spw": dict(DEFAULT_INDOOR_HARD_VENUE_SPW),
+        "clay_venue_spw": {t: dict(m) for t, m in DEFAULT_CLAY_VENUE_SPW.items()},
+        "clay_weather_spw_weights": {t: dict(m) for t, m in DEFAULT_CLAY_WEATHER_SPW_WEIGHTS.items()},
         "feature_names": list(B1_B2_DISP_COLS),
         "mu_x": [float(v) for v in fit_full["mu_x"]],
         "sd_x": [float(v) for v in fit_full["sd_x"]],
@@ -1428,7 +1533,7 @@ def validate_deriv_dispersion_model_json(model_json: Any) -> dict[str, Any]:
         if np.any(np.asarray(mu0_blk["sd_xm"], dtype=np.float64) <= 0.0):
             raise ValueError("v7_deriv_dispersion_model.json mu0_hold_model sd_xm must be strictly positive")
 
-    for opt_grp_key in ("surface_groups", "market_anchored_groups"):
+    for opt_grp_key in ("surface_groups", "market_anchored_groups", "tier_groups"):
         opt_blk = model_json.get(opt_grp_key)
         if opt_blk is not None:
             if not isinstance(opt_blk, dict):
@@ -1682,20 +1787,34 @@ def _resolve_dispersion_group(
     best_of: int,
     surface: str = "",
     market_anchored: bool = False,
+    tier: str = "",
+    indoor: bool = False,
 ) -> dict[str, Any] | None:
     """Resolve the active dispersion baseline group with 100% legacy backward compatibility.
 
-    - Legacy calls (`surface=""`, `market_anchored=False`) resolve strictly from `groups[g_key]`.
+    - Legacy calls (`surface=""`, `market_anchored=False`, `tier=""`, `indoor=False`)
+      resolve strictly from `groups[g_key]`.
+    - When `tier` is Challenger (`"c"`, `"ch"`, `"chall"`, `"challenger"`) on ATP Bo3,
+      selects `tier_groups["atp_challenger_bo3"]` (D-78).
     - When `market_anchored=True`, prefers `market_anchored_groups` (using `atp_bo5_hard` /
-      `atp_bo5_nonhard` when `surface` is supplied on ATP Bo5), falling back to `groups[g_key]`.
+      `atp_bo5_nonhard` on ATP Bo5, or `atp_bo3_indoor_hard` when `indoor=True` on ATP Hard Bo3).
     - When `market_anchored=False` and `surface` is supplied on ATP Bo5, checks `surface_groups`
       (`atp_bo5_hard` / `atp_bo5_nonhard`), falling back to `groups[g_key]`.
     """
     g_key = group_key_for_match(tour=tour, best_of=best_of)
+    t_raw = str(tier or "").strip().lower()
+    if g_key == "atp_bo3" and t_raw in ("c", "ch", "chall", "challenger"):
+        t_groups = model_json.get("tier_groups")
+        if isinstance(t_groups, dict) and isinstance(t_groups.get("atp_challenger_bo3"), dict):
+            return t_groups["atp_challenger_bo3"]
+        return DEFAULT_TIER_GROUPS["atp_challenger_bo3"]
+
     s_raw = str(surface or "").strip().lower()
     surf_key: str | None = None
     if g_key == "atp_bo5" and s_raw:
         surf_key = "atp_bo5_hard" if "hard" in s_raw else "atp_bo5_nonhard"
+    elif g_key == "atp_bo3" and bool(indoor) and (not s_raw or "hard" in s_raw):
+        surf_key = "atp_bo3_indoor_hard"
 
     if market_anchored:
         ma_groups = model_json.get("market_anchored_groups")
@@ -1730,6 +1849,8 @@ def predict_deriv_sigmas(
     *,
     surface: str = "",
     market_anchored: bool = False,
+    tier: str = "",
+    indoor: bool = False,
     match_date: str | pd.Timestamp | None = None,
     p1_entry: str = "",
     p2_entry: str = "",
@@ -1740,11 +1861,10 @@ def predict_deriv_sigmas(
       - Exact symmetry: `predict_deriv_sigmas(A, B, ...) == predict_deriv_sigmas(B, A, ...)`
         bit-for-bit (when `p1_entry` and `p2_entry` are swapped correspondingly).
       - Strictly positive finite outputs bounded within `[sigma_min, sigma_max]` (`[0.02, 0.65]`).
-      - Backward compatible: omitting `surface` and `market_anchored` reproduces legacy
-        `(tour, best_of)` group baselines bit-for-bit.
-      - D-77 surface-aware & market-anchored support: passing `surface="Hard"` on ATP Bo5
-        and/or `market_anchored=True` selects the verified OOS `surface_groups` /
-        `market_anchored_groups` baseline (fixing Hard Bo5 `FAV 3-0` over-pricing).
+      - Backward compatible: omitting `surface`, `market_anchored`, `tier`, and `indoor`
+        reproduces legacy `(tour, best_of)` group baselines bit-for-bit.
+      - D-77/D-78 support: `surface="Hard"` on ATP Bo5, `market_anchored=True`, `tier="challenger"`,
+        and `indoor=True` on ATP Hard Bo3 select the verified OOS dispersion baselines.
     """
     if not isinstance(model_json, dict):
         return float(BASELINE_SIGMA_SUM), float(BASELINE_SIGMA_DIFF)
@@ -1755,6 +1875,8 @@ def predict_deriv_sigmas(
         best_of=best_of,
         surface=surface,
         market_anchored=market_anchored,
+        tier=tier,
+        indoor=indoor,
     )
     if not isinstance(grp, dict):
         return float(BASELINE_SIGMA_SUM), float(BASELINE_SIGMA_DIFF)
@@ -1912,6 +2034,38 @@ def build_deriv_mu0_features(
     return np.where(np.isfinite(arr), arr, 0.0)
 
 
+def _lookup_venue_base_spw(
+    tour: str,
+    surface: str,
+    *,
+    is_indoor: float = 0.0,
+    tourney_name: str = "",
+    model_json: dict[str, Any] | None = None,
+) -> float | None:
+    """Resolve optional D-78 venue EB `base_spw` prior for Indoor Hard or Clay venues."""
+    tn = str(tourney_name or "").strip().lower()
+    if not tn:
+        return None
+    t_low = "wta" if str(tour or "atp").strip().lower() == "wta" else "atp"
+    s_clean = str(surface or "hard").strip().lower()
+    if s_clean == "clay":
+        clay_tbl = (model_json.get("clay_venue_spw") if isinstance(model_json, dict) else None) or DEFAULT_CLAY_VENUE_SPW
+        sub = clay_tbl.get(t_low) if isinstance(clay_tbl, dict) else None
+        if isinstance(sub, dict):
+            for key, val in sub.items():
+                if key in tn:
+                    return float(val)
+    elif s_clean == "hard" and t_low == "atp" and float(is_indoor) >= 0.5:
+        ind_tbl = (model_json.get("indoor_hard_venue_spw") if isinstance(model_json, dict) else None) or DEFAULT_INDOOR_HARD_VENUE_SPW
+        if isinstance(ind_tbl, dict):
+            if "finals" in tn and "atp_finals" in ind_tbl:
+                return float(ind_tbl["atp_finals"])
+            for key, val in ind_tbl.items():
+                if key != "atp_finals" and key in tn:
+                    return float(val)
+    return None
+
+
 def predict_deriv_base_spw(
     p1_state: dict[str, Any] | None,
     p2_state: dict[str, Any] | None,
@@ -1924,20 +2078,52 @@ def predict_deriv_base_spw(
     elevation_km: float = 0.0,
     tourney_cpi: float = 0.0,
     prior_cpi_spw: float | None = None,
+    tier: str = "",
+    tourney_name: str = "",
+    weather_spw_delta: float = 0.0,
 ) -> float:
-    """Predict calibrated H8 matchup `base_spw` with exact player-swap symmetry and safe fallback."""
+    """Predict calibrated H8 matchup `base_spw` with exact player-swap symmetry and safe fallback.
+
+    Optional D-78 extensions (100% backward-compatible when omitted):
+      - `tier="challenger"` / `"125"` uses Challenger/lower-tier empirical `base_spw` (`-1.6..-2.4 pp`).
+      - `tourney_name` resolves Indoor Hard or Clay venue EB `base_spw` when `prior_cpi_spw` is absent.
+      - `weather_spw_delta` adds match-day `sportweather` Clay SPW shift (clamped to `[-0.035, +0.035]`).
+    """
     t_low = str(tour or "atp").strip().lower()
     s_raw = str(surface or "Hard").strip().lower()
     s_clean = s_raw if s_raw in ("hard", "clay", "grass") else "hard"
-    default_spw = float(BASE_SPW_BY_TOUR_SURFACE.get((t_low, s_clean), 0.635 if t_low == "atp" else 0.560))
+    tier_low = str(tier or "").strip().lower()
+    is_lower_tier = tier_low in ("c", "ch", "chall", "challenger", "125", "125k", "wta125", "q", "quali")
+
+    if is_lower_tier:
+        ch_tbl = model_json.get("base_spw_challenger") if isinstance(model_json, dict) else None
+        if isinstance(ch_tbl, dict) and f"{t_low}_{s_clean}" in ch_tbl:
+            default_spw = float(ch_tbl[f"{t_low}_{s_clean}"])
+        else:
+            default_spw = float(
+                BASE_SPW_BY_TOUR_SURFACE_CHALLENGER.get(
+                    (t_low, s_clean),
+                    BASE_SPW_BY_TOUR_SURFACE.get((t_low, s_clean), 0.620 if t_low == "atp" else 0.550),
+                )
+            )
+    else:
+        default_spw = float(BASE_SPW_BY_TOUR_SURFACE.get((t_low, s_clean), 0.635 if t_low == "atp" else 0.560))
+
+    wx_delta = max(-0.035, min(0.035, _f(weather_spw_delta, 0.0)))
+    venue_spw = None
+    if prior_cpi_spw is None and not is_lower_tier and tourney_name:
+        venue_spw = _lookup_venue_base_spw(
+            t_low, s_clean, is_indoor=is_indoor, tourney_name=tourney_name, model_json=model_json
+        )
+    eff_default_spw = float(max(BASE_SPW_MIN, min(BASE_SPW_MAX, (venue_spw if venue_spw is not None else default_spw) + wx_delta)))
 
     if not isinstance(model_json, dict):
-        return default_spw
+        return eff_default_spw
     mu0_blk = model_json.get("mu0_hold_model")
     if not isinstance(mu0_blk, dict):
-        return default_spw
+        return eff_default_spw
     if not (has_deriv_dispersion_state(p1_state) and has_deriv_dispersion_state(p2_state)):
-        return default_spw
+        return eff_default_spw
     assert p1_state is not None and p2_state is not None
 
     n_m = len(MU0_ENET_FEATURE_NAMES)
@@ -1951,7 +2137,7 @@ def predict_deriv_base_spw(
         or len(w_mu0) != n_m
         or not (math.isfinite(intercept) and np.all(np.isfinite(mu_xm)) and np.all(np.isfinite(sd_xm)) and np.all(np.isfinite(w_mu0)))
     ):
-        return default_spw
+        return eff_default_spw
 
     d_min = _f(mu0_blk.get("delta_mu0_min"), DELTA_MU0_MIN)
     d_max = _f(mu0_blk.get("delta_mu0_max"), DELTA_MU0_MAX)
@@ -1967,15 +2153,15 @@ def predict_deriv_base_spw(
         is_indoor=is_indoor,
         elevation_km=elevation_km,
         tourney_cpi=tourney_cpi,
-        prior_cpi_spw=prior_cpi_spw,
+        prior_cpi_spw=prior_cpi_spw if prior_cpi_spw is not None else venue_spw,
     )
     xs = (x_raw - mu_xm) / np.maximum(sd_xm, 1e-6)
     d_mu0 = float(np.clip(intercept + float(np.dot(xs, w_mu0)), d_min, d_max))
-    spw0 = max(s_min, min(s_max, default_spw))
+    spw0 = max(s_min, min(s_max, eff_default_spw))
     mu0_base = math.log(spw0 / (1.0 - spw0))
     spw_out = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, mu0_base + d_mu0))))
     if not math.isfinite(spw_out):
-        return default_spw
+        return eff_default_spw
     return float(max(s_min, min(s_max, spw_out)))
 
 
