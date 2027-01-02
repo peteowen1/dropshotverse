@@ -606,14 +606,26 @@ def filter_frozen_archive(archive: pd.DataFrame) -> pd.DataFrame:
     return archive.loc[keep].copy()
 
 
-def load_matches_with_bridge(loader_module, include_lower: bool = True) -> pd.DataFrame:
+def load_matches_with_bridge(
+    loader_module,
+    include_lower: bool = True,
+    min_year: int | None = None,
+) -> pd.DataFrame:
     """Load frozen Sackmann archive (`<= 2025`) and append live 2026+ feeds (TML + WTA API).
 
     Works unchanged with `elo_baseline`, `elo_raw_ratings_for_xgb`, and
     `hierarchical_model`. Callers pass the result straight into that same
     module's `prepare()`.
     """
-    archive = filter_frozen_archive(loader_module.load_matches())
+    if min_year is not None:
+        try:
+            raw_arch = loader_module.load_matches(min_year=min_year)
+        except TypeError:
+            raw_arch = loader_module.load_matches()
+    else:
+        raw_arch = loader_module.load_matches()
+    archive = filter_frozen_archive(raw_arch)
+    del raw_arch
     bridges = [build_bridge(tour, include_lower=include_lower) for tour in ("atp", "wta")]
     combined = pd.concat([archive, *bridges], ignore_index=True)
     log(

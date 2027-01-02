@@ -665,3 +665,53 @@ def test_games_and_handicaps_sigma_overrides_and_same_week_cpi_shock() -> None:
     bf = ev7.compute_matchup_base_spw(r1, r2, tour="atp", surface="Hard", same_week_cpi_logit_shift=s_fast)
     br = ev7.compute_matchup_base_spw(r2, r1, tour="atp", surface="Hard", same_week_cpi_logit_shift=s_fast)
     assert bf > b0 and abs(bf - br) < 1e-12
+
+
+def test_d71_atp_challenger_rf_shift_antisymmetry_gating_and_expiry() -> None:
+    """D-71 RF_WT_GM_SRGM_DeL ATP-Challenger-only offset: antisymmetry, gating, direction & same-week expiry."""
+    import pandas as pd
+
+    t0_d = float((pd.Timestamp("2027-01-12") - pd.Timestamp("1970-01-01")).days)
+    base_p = {
+        "ridge_bt_overall": 0.15,
+        "ridge_bt_hard": 0.0,
+        "ridge_bt_var": 0.03,
+        "ratings_as_of": "2027-01-12",
+        "days_since_last": 2.0,
+        "matches_7d": 1,
+        "prev_retired": 0,
+        "prev_match_3set": 0,
+    }
+    # Hot within-tournament games winner, uninflated by TB/BP luck
+    p_hot = dict(
+        base_p,
+        rf_gm_mu=0.06, rf_gm_var=0.005,
+        rf_sr_a=0.04, rf_sr_av=0.02, rf_sr_b=-0.04, rf_sr_bv=0.02,
+        rf_deluck_tb_bp=-0.04, rf_wt_gm_res=0.08, rf_wt_days=t0_d,
+    )
+    # Lucky TB/BP overperformer, cold within-tournament games
+    p_lucky = dict(
+        base_p,
+        rf_gm_mu=0.01, rf_gm_var=0.005,
+        rf_sr_a=0.04, rf_sr_av=0.02, rf_sr_b=-0.04, rf_sr_bv=0.02,
+        rf_deluck_tb_bp=+0.08, rf_wt_gm_res=-0.05, rf_wt_days=t0_d,
+    )
+
+    # 1. ATP Challenger ('C') within same tournament week -> positive edge + exact <1e-12 swap antisymmetry
+    r_ab = ev7.price_v7_matchup(p_hot, p_lucky, tour="atp", surface="Hard", best_of=3, tourney_level="C", match_date="2027-01-14")
+    r_ba = ev7.price_v7_matchup(p_lucky, p_hot, tour="atp", surface="Hard", best_of=3, tourney_level="C", match_date="2027-01-14")
+    assert r_ab["challenger_rf_logit_shift"] > 0.25
+    assert r_ab["p_win_1"] > 0.56
+    assert abs(r_ab["challenger_rf_logit_shift"] + r_ba["challenger_rf_logit_shift"]) < 1e-12
+    assert abs(r_ab["p_win_1"] + r_ba["p_win_1"] - 1.0) < 1e-12
+
+    # 2. Within-tournament rf_wt_gm_res expires cleanly after >10 days (new event week)
+    s_same_wk = ev7.compute_atp_challenger_rf_logit_shift(p_hot, p_lucky, tour="atp", surface="Hard", tourney_level="C", match_date="2027-01-14")
+    s_next_mo = ev7.compute_atp_challenger_rf_logit_shift(p_hot, p_lucky, tour="atp", surface="Hard", tourney_level="C", match_date="2027-02-01")
+    assert 0.0 < s_next_mo < s_same_wk - 0.10
+
+    # 3. Strictly zero on ATP Main Tour, WTA Main, WTA 125K, and legacy dicts without rf_* columns
+    for tr, lvl in (("atp", "A"), ("atp", "M"), ("atp", "G"), ("wta", "C"), ("wta", "P")):
+        res = ev7.price_v7_matchup(p_hot, p_lucky, tour=tr, surface="Hard", best_of=3, tourney_level=lvl, match_date="2027-01-14")
+        assert res["challenger_rf_logit_shift"] == 0.0
+    assert ev7.compute_atp_challenger_rf_logit_shift(base_p, base_p, tour="atp", surface="Hard", tourney_level="C", match_date="2027-01-14") == 0.0

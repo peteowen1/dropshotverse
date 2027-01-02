@@ -18,6 +18,7 @@ Provides:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import re
@@ -549,7 +550,11 @@ def _load_live_ranking_lookup(
     dd_root: Path,
     match_df: pd.DataFrame | None = None,
 ) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """Load official weekly rankings (2000-2026) augmented with live 2026+ match rank points."""
+    """Load official weekly rankings (2000-2026) augmented with live 2026+ match rank points.
+
+    Uses integer player IDs (avoiding millions of per-row string objects) and restricts
+    to players appearing in `match_df` when provided, cutting peak RAM ~10x with exact parity.
+    """
     tdir = dd_root / "raw" / "github" / tour
     files = [
         tdir / f"{tour}_rankings_00s.csv",
@@ -557,7 +562,25 @@ def _load_live_ranking_lookup(
         tdir / f"{tour}_rankings_20s.csv",
         tdir / f"{tour}_rankings_current.csv",
     ]
-    parts: list[pd.DataFrame] = []
+    prefix = f"{tour}:"
+    active_pids: set[int] | None = None
+    if match_df is not None and not match_df.empty and {"winner_uid", "loser_uid"}.issubset(match_df.columns):
+        ap: set[int] = set()
+        for col in ("winner_uid", "loser_uid"):
+            for u in match_df[col].dropna().unique():
+                us = str(u)
+                if us.startswith(prefix):
+                    tail = us[len(prefix):]
+                    if tail.isdigit():
+                        ap.add(int(tail))
+        if ap:
+            active_pids = ap
+
+    pid_chunks: list[np.ndarray] = []
+    day_chunks: list[np.ndarray] = []
+    pts_chunks: list[np.ndarray] = []
+    max_rk_day = -1
+
     for fp in files:
         if not fp.exists():
             continue
@@ -567,42 +590,99 @@ def _load_live_ranking_lookup(
             continue
         if d.empty:
             continue
-        dt = pd.to_datetime(d["ranking_date"].astype(str).str.slice(0, 8), format="%Y%m%d", errors="coerce")
+        pids = pd.to_numeric(d["player"], errors="coerce")
         pts = pd.to_numeric(d["points"], errors="coerce")
-        ok = dt.notna() & d["player"].notna() & pts.notna() & (pts > 0.0)
+        dt = pd.to_datetime(d["ranking_date"].astype(str).str.slice(0, 8), format="%Y%m%d", errors="coerce")
+        ok = dt.notna() & pids.notna() & pts.notna() & (pts > 0.0)
         if ok.any():
-            days = (dt.loc[ok] - pd.Timestamp("1970-01-01")).dt.days.astype(np.int32)
-            uids = tour + ":" + d.loc[ok, "player"].astype(str).str.replace(r"\.0$", "", regex=True)
-            parts.append(pd.DataFrame({"uid": uids.values, "days": days.values, "pts": pts.loc[ok].values}))
+            days_all = (dt.loc[ok] - pd.Timestamp("1970-01-01")).dt.days.to_numpy(dtype=np.int32)
+            file_max = int(days_all.max())
+            if file_max > max_rk_day:
+                max_rk_day = file_max
+            p_arr = pids.loc[ok].to_numpy(dtype=np.int64)
+            pt_arr = pts.loc[ok].to_numpy(dtype=np.float32)
+            if active_pids is not None:
+                keep = np.isin(p_arr, list(active_pids))
+                if not keep.any():
+                    continue
+                p_arr = p_arr[keep]
+                days_all = days_all[keep]
+                pt_arr = pt_arr[keep]
+            pid_chunks.append(p_arr)
+            day_chunks.append(days_all)
+            pts_chunks.append(pt_arr)
 
     # Augment post-Sackmann-freeze rankings from live 2026+ match winner/loser rank_points
+    extra_str_rows: list[tuple[str, int, float]] = []
     if match_df is not None and not match_df.empty:
-        max_rk_day = max((int(p["days"].max()) for p in parts), default=-1)
+        days_m = match_df["days"].to_numpy(dtype=np.int32)
         for uid_c, pts_c in (("winner_uid", "winner_rank_points"), ("loser_uid", "loser_rank_points")):
             if uid_c not in match_df.columns or pts_c not in match_df.columns:
                 continue
             pts = pd.to_numeric(match_df[pts_c], errors="coerce")
-            days = match_df["days"].to_numpy(dtype=np.int32)
-            ok = pts.notna() & (pts > 0.0) & (days > max_rk_day)
+            ok = pts.notna() & (pts > 0.0) & (days_m > max_rk_day)
             if ok.any():
-                parts.append(
-                    pd.DataFrame({
-                        "uid": match_df.loc[ok, uid_c].astype(str).values,
-                        "days": days[ok.to_numpy()],
-                        "pts": pts.loc[ok].to_numpy(dtype=np.float64),
-                    })
-                )
-
-    if not parts:
-        return {}
-    rk = pd.concat(parts, ignore_index=True)
-    rk = rk.sort_values(["uid", "days"], kind="mergesort").drop_duplicates(["uid", "days"], keep="last")
+                ok_np = ok.to_numpy()
+                uids_ok = match_df.loc[ok, uid_c].astype(str).tolist()
+                days_ok = days_m[ok_np].tolist()
+                pts_ok = pts.loc[ok].to_numpy(dtype=np.float32).tolist()
+                ep_l: list[int] = []
+                ed_l: list[int] = []
+                ept_l: list[float] = []
+                for us, dv, pv in zip(uids_ok, days_ok, pts_ok):
+                    if us.startswith(prefix) and us[len(prefix):].isdigit():
+                        ep_l.append(int(us[len(prefix):]))
+                        ed_l.append(int(dv))
+                        ept_l.append(float(pv))
+                    else:
+                        extra_str_rows.append((us, int(dv), float(pv)))
+                if ep_l:
+                    pid_chunks.append(np.asarray(ep_l, dtype=np.int64))
+                    day_chunks.append(np.asarray(ed_l, dtype=np.int32))
+                    pts_chunks.append(np.asarray(ept_l, dtype=np.float32))
 
     out: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-    for uid, grp in rk.groupby("uid", sort=False):
-        lp = np.log1p(grp["pts"].to_numpy(dtype=np.float64)).astype(np.float32)
-        cmax = np.maximum.accumulate(lp).astype(np.float32)
-        out[str(uid)] = (grp["days"].to_numpy(dtype=np.int32), lp, cmax)
+    if pid_chunks:
+        all_p = np.concatenate(pid_chunks)
+        all_d = np.concatenate(day_chunks)
+        all_pts = np.concatenate(pts_chunks)
+        del pid_chunks, day_chunks, pts_chunks
+        # Stable sort by (pid, days) keeping last duplicate per (pid, days)
+        order = np.lexsort((all_d, all_p))
+        all_p = all_p[order]
+        all_d = all_d[order]
+        all_pts = all_pts[order]
+        del order
+        # Keep last occurrence of each (pid, day)
+        n_tot = len(all_p)
+        if n_tot > 1:
+            is_last = np.empty(n_tot, dtype=bool)
+            is_last[:-1] = (all_p[:-1] != all_p[1:]) | (all_d[:-1] != all_d[1:])
+            is_last[-1] = True
+            if not is_last.all():
+                all_p = all_p[is_last]
+                all_d = all_d[is_last]
+                all_pts = all_pts[is_last]
+        # Slice per unique pid
+        if len(all_p):
+            split_idx = np.flatnonzero(all_p[1:] != all_p[:-1]) + 1
+            starts = np.concatenate(([0], split_idx))
+            ends = np.concatenate((split_idx, [len(all_p)]))
+            for st, en in zip(starts.tolist(), ends.tolist()):
+                pid_i = int(all_p[st])
+                lp = np.log1p(all_pts[st:en].astype(np.float64)).astype(np.float32)
+                cmax = np.maximum.accumulate(lp).astype(np.float32)
+                out[f"{prefix}{pid_i}"] = (all_d[st:en].copy(), lp, cmax)
+        del all_p, all_d, all_pts
+
+    if extra_str_rows:
+        edf = pd.DataFrame(extra_str_rows, columns=["uid", "days", "pts"])
+        edf = edf.sort_values(["uid", "days"], kind="mergesort").drop_duplicates(["uid", "days"], keep="last")
+        for uid, grp in edf.groupby("uid", sort=False):
+            lp = np.log1p(grp["pts"].to_numpy(dtype=np.float64)).astype(np.float32)
+            cmax = np.maximum.accumulate(lp).astype(np.float32)
+            out[str(uid)] = (grp["days"].to_numpy(dtype=np.int32), lp, cmax)
+
     return out
 
 
@@ -734,10 +814,23 @@ def _normalize_match_frame(df: pd.DataFrame, tour: str) -> pd.DataFrame:
         "w_bpSaved", "l_bpSaved", "w_bpFaced", "l_bpFaced",
     ):
         if col not in work.columns:
-            work[col] = np.nan
+            work[col] = np.float32(np.nan)
+        else:
+            work[col] = pd.to_numeric(work[col], errors="coerce").astype(np.float32)
     if "score" not in work.columns:
         work["score"] = ""
 
+    keep_cols = [
+        "days", "tkey_norm", "tourney_name_s", "surface_clean", "round_str", "round_ord",
+        "mnum", "best_of_i", "src_prio", "minutes_f", "winner_uid", "loser_uid", "score",
+        "winner_ht", "loser_ht", "winner_rank_points", "loser_rank_points",
+        "w_svpt", "l_svpt", "w_ace", "l_ace", "w_df", "l_df",
+        "w_1stIn", "l_1stIn", "w_1stWon", "l_1stWon", "w_2ndWon", "l_2ndWon",
+        "w_bpSaved", "l_bpSaved", "w_bpFaced", "l_bpFaced",
+    ]
+    if "indoor" in work.columns:
+        keep_cols.append("indoor")
+    work = work[keep_cols]
     work = work.sort_values(["days", "tkey_norm", "round_ord", "mnum", "src_prio"], kind="mergesort")
     work = work.drop_duplicates(subset=["days", "winner_uid", "loser_uid", "round_str"], keep="first")
     work = work.sort_values(["days", "tkey_norm", "round_ord", "mnum"], kind="mergesort").reset_index(drop=True)
@@ -751,14 +844,12 @@ def load_all_tiers_live_archive(
 ) -> pd.DataFrame:
     """Load frozen Sackmann (2015-2025) + live TML/WTA API (2026+) all-tier matches, keeping RET & W/O."""
     use_cols = {
-        "tourney_id", "tourney_name", "surface", "tourney_level", "tourney_date",
+        "tourney_name", "surface", "tourney_date",
         "match_num", "round", "score", "best_of", "minutes", "indoor",
-        "winner_id", "winner_name", "winner_entry", "winner_age", "winner_ht", "winner_hand",
-        "winner_rank", "winner_rank_points",
-        "loser_id", "loser_name", "loser_entry", "loser_age", "loser_ht", "loser_hand",
-        "loser_rank", "loser_rank_points",
-        "w_ace", "w_df", "w_svpt", "w_1stIn", "w_1stWon", "w_2ndWon", "w_SvGms", "w_bpSaved", "w_bpFaced",
-        "l_ace", "l_df", "l_svpt", "l_1stIn", "l_1stWon", "l_2ndWon", "l_SvGms", "l_bpSaved", "l_bpFaced",
+        "winner_id", "winner_name", "winner_ht", "winner_rank_points",
+        "loser_id", "loser_name", "loser_ht", "loser_rank_points",
+        "w_ace", "w_df", "w_svpt", "w_1stIn", "w_1stWon", "w_2ndWon", "w_bpSaved", "w_bpFaced",
+        "l_ace", "l_df", "l_svpt", "l_1stIn", "l_1stWon", "l_2ndWon", "l_bpSaved", "l_bpFaced",
     }
     tdir = dd_root / "raw" / "github" / tour
     if not tdir.exists():
@@ -841,7 +932,11 @@ def load_all_tiers_live_archive(
     if not parts:
         return pd.DataFrame()
     raw = pd.concat(parts, ignore_index=True)
-    return _normalize_match_frame(raw, tour)
+    del parts
+    out = _normalize_match_frame(raw, tour)
+    del raw
+    gc.collect()
+    return out
 
 
 def _run_tour_state_machine(
@@ -860,7 +955,9 @@ def _run_tour_state_machine(
     base_df_def = 0.040 if tour == "atp" else 0.052
     base_spw_def = 0.640 if tour == "atp" else 0.575
 
-    sub = df[df["days"] <= as_of_days].reset_index(drop=True)
+    if len(df) == 0:
+        return {}, {k: dict(v) for k, v in DEFAULT_TOUR_SURFACE_BASELINES[tour].items()}
+    sub = df if int(df["days"].max()) <= as_of_days else df[df["days"] <= as_of_days].reset_index(drop=True)
     n = len(sub)
     if n == 0:
         return {}, {k: dict(v) for k, v in DEFAULT_TOUR_SURFACE_BASELINES[tour].items()}
@@ -1377,6 +1474,8 @@ def compute_live_base_layer_states(
         )
         all_states.update(tour_states)
         baselines[tour] = tour_sf_base
+        del df_tour, rk_map, static_ht, tour_states
+        gc.collect()
 
     return all_states, baselines
 
