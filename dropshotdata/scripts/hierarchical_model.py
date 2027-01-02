@@ -899,19 +899,25 @@ def adf_update_full_dp(m_a: float, v_a: float, m_b: float, v_b: float,
 
 # ------------------------------------------------------------------- data prep
 
-def load_matches() -> pd.DataFrame:
+def load_matches(min_year: int | None = None) -> pd.DataFrame:
     frames = []
     cols = ["tourney_date", "tourney_level", "surface", "score", "best_of", "round",
             "winner_id", "loser_id", "winner_name", "loser_name",
             "w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon"]
+    col_set = set(cols)
+    stat_cols = ("w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon")
     for tour in ("atp", "wta"):
         pats = [f"{tour}_matches_[0-9]*.csv",
                 f"{tour}_matches_qual_chall_[0-9]*.csv",
                 f"{tour}_matches_qual_itf_[0-9]*.csv"]
         for pat in pats:
             for p in sorted((ARCHIVE / tour).glob(pat)):
+                if min_year is not None:
+                    stem_yr = p.stem.rsplit("_", 1)[-1]
+                    if stem_yr.isdigit() and int(stem_yr) < min_year:
+                        continue
                 try:
-                    df = pd.read_csv(p, low_memory=False)
+                    df = pd.read_csv(p, usecols=lambda c: c in col_set, low_memory=False)
                 except Exception:                              # noqa: BLE001
                     continue
                 if not len(df):
@@ -919,9 +925,13 @@ def load_matches() -> pd.DataFrame:
                 for c in cols:
                     if c not in df.columns:
                         df[c] = np.nan
+                for sc in stat_cols:
+                    df[sc] = pd.to_numeric(df[sc], errors="coerce").astype(np.float32)
                 df["tour"] = tour
                 df["level_file"] = "tour" if "qual" not in p.name else "lower"
                 frames.append(df[cols + ["tour", "level_file"]])
+    if not frames:
+        return pd.DataFrame(columns=cols + ["tour", "level_file"])
     return pd.concat(frames, ignore_index=True)
 
 

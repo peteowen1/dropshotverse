@@ -16,6 +16,7 @@ Verified strictly OOS (2020-2026 Pinnacle Closing, n=23,584):
 """
 from __future__ import annotations
 
+import gc
 import json
 import math
 from datetime import datetime, timezone
@@ -132,6 +133,31 @@ CHALL_FATIGUE_BETAS = {
 }
 CHALL_RET_DECAY_TAU_DAYS = 30.0
 CHALL_FATIGUE_MAX_SHIFT = 0.35
+
+# D-71 strictly round-flushed ATP-Challenger-only offset (calibrated strictly on Tune < 2025-07-01
+# in `exp_d71_round_flushed_oos.py`; Locked Holdout >= 2025-07-01: ALL n=13,152 -16.84 bps p<1e-4,
+# BF Close n=3,688 -21.59 bps p=0.0059, BF Balanced Open n=3,131 -21.54 bps p=0.0111, 2%qK +2.95% / 6%qK +2.42%).
+# Main Tour RF_WT_Ace_RPW failed OOS replication (+1.42..+9.77 bps on B5) and is intentionally NOT wired.
+CHALL_RF_GM_SCALE = 1.8120
+CHALL_RF_BETAS = {
+    "wt_gm": 1.05709,
+    "srgm": -0.07626,
+    "deluck": -1.66458,
+}
+CHALL_RF_MAX_SHIFT = 0.45
+CHALL_RF_WT_WINDOW_DAYS = 10.0
+CHALL_RF_DELUCK_DECAY_DAYS = 60.0
+RF_PLAYER_STATE_COLS: tuple[str, ...] = (
+    "rf_gm_mu",
+    "rf_gm_var",
+    "rf_sr_a",
+    "rf_sr_av",
+    "rf_sr_b",
+    "rf_sr_bv",
+    "rf_deluck_tb_bp",
+    "rf_wt_gm_res",
+    "rf_wt_days",
+)
 FATIGUE_ROUND_ORDER: dict[str, int] = {
     "Q1": 1, "Q2": 2, "Q3": 3, "Q4": 4, "Q5": 5,
     "ER": 6, "RR": 8,
@@ -786,6 +812,95 @@ def compute_challenger_fatigue_logit_shift(
     return float(max(-CHALL_FATIGUE_MAX_SHIFT, min(CHALL_FATIGUE_MAX_SHIFT, shift)))
 
 
+def compute_atp_challenger_rf_logit_shift(
+    r1: dict,
+    r2: dict,
+    tour: str = "atp",
+    surface: str = "Hard",
+    tourney_level: str = "A",
+    best_of: int = 3,
+    match_date: str | pd.Timestamp | None = None,
+) -> float:
+    """Apply D-71 strictly round-flushed ATP-Challenger-only offset (`RF_WT_GM_SRGM_DeL`).
+
+    Combines within-tournament opponent-adjusted games dominance (`rf_wt_gm_res`, gated to
+    the same event week `<= 10d`), Serve/Return 2D-GH vs Games-Kalman discrepancy (`srgm`),
+    and TB+BP luck-excess regression (`rf_deluck_tb_bp`). Strictly zero on ATP Main Tour,
+    WTA Main/125K, or legacy player dicts lacking `rf_*` columns. Guaranteed `< 1e-12`
+    antisymmetric under P1 <-> P2 swap.
+    """
+    if str(tour or "").strip().lower() != "atp":
+        return 0.0
+    if str(tourney_level or "").strip().upper() not in CHALLENGER_TOURNEY_LEVELS:
+        return 0.0
+    if ("rf_gm_mu" not in r1) or ("rf_gm_mu" not in r2):
+        return 0.0
+    gm1_raw = _f(r1.get("rf_gm_mu"), float("nan"))
+    gm2_raw = _f(r2.get("rf_gm_mu"), float("nan"))
+    if not (math.isfinite(gm1_raw) and math.isfinite(gm2_raw)):
+        return 0.0
+
+    s_key = str(surface or "Hard").strip().lower()
+    if s_key not in ("hard", "clay", "grass"):
+        s_key = "hard"
+    t0_ep = pd.Timestamp("1970-01-01")
+    m_ts = pd.to_datetime(match_date, errors="coerce") if match_date is not None else pd.NaT
+    if pd.notna(m_ts) and getattr(m_ts, "tzinfo", None) is not None:
+        m_ts = m_ts.tz_localize(None)
+    m_days = float((m_ts - t0_ep).days) if pd.notna(m_ts) else float("nan")
+
+    def _proj(r: dict) -> tuple[float, float, float, float, float, float, float, float]:
+        asof = pd.to_datetime(r.get("ratings_as_of"), errors="coerce")
+        if pd.notna(asof) and getattr(asof, "tzinfo", None) is not None:
+            asof = asof.tz_localize(None)
+        dt = max(0.0, float((m_ts - asof).days)) if (pd.notna(m_ts) and pd.notna(asof)) else 0.0
+        dec_long = math.exp(-max(0.0, dt - 120.0) / (2.5 * 365.25))
+        gm_m = _f(r.get("rf_gm_mu"), -0.02) * dec_long
+        gm_v = min(0.030, max(0.0008, _f(r.get("rf_gm_var"), 0.015)) + 0.000018 * dt) + 0.0003
+        sr_a = _f(r.get("rf_sr_a"), -0.02) * dec_long
+        sr_av = min(0.16, max(0.003, _f(r.get("rf_sr_av"), 0.09)) + 0.00005 * dt)
+        sr_b = _f(r.get("rf_sr_b"), 0.02) * dec_long
+        sr_bv = min(0.16, max(0.003, _f(r.get("rf_sr_bv"), 0.09)) + 0.00005 * dt)
+        deluck = _f(r.get("rf_deluck_tb_bp"), 0.0) * math.exp(-dt / CHALL_RF_DELUCK_DECAY_DAYS)
+        wt_gm = _f(r.get("rf_wt_gm_res"), 0.0)
+        wt_d = _f(r.get("rf_wt_days"), 0.0)
+        if wt_gm != 0.0 and wt_d > 0.0:
+            if math.isfinite(m_days):
+                gap_wt = m_days - wt_d
+                if gap_wt < -1.0 or gap_wt > CHALL_RF_WT_WINDOW_DAYS:
+                    wt_gm = 0.0
+            elif dt > CHALL_RF_WT_WINDOW_DAYS:
+                wt_gm = 0.0
+        else:
+            wt_gm = 0.0
+        return gm_m, gm_v, sr_a, sr_av, sr_b, sr_bv, deluck, wt_gm
+
+    gm1, gv1, a1, av1, b1, bv1, dl1, wt1 = _proj(r1)
+    gm2, gv2, a2, av2, b2, bv2, dl2, wt2 = _proj(r2)
+
+    gm_lgt_cal = CHALL_RF_GM_SCALE * (gm1 - gm2) / math.sqrt(max(1e-4, gv1 + gv2 + 0.025))
+    b0 = _logit(BASE_SPW_BY_TOUR_SURFACE.get(("atp", s_key), 0.642))
+    d1m = b0 + a1 + b2
+    d2m = b0 + a2 + b1
+    d1v = av1 + bv2
+    d2v = av2 + bv1
+    bo_2 = np.array([int(best_of), int(best_of)], dtype=np.int64)
+    pv = gh.p_match_gh_vec(
+        np.array([d1m, d2m]), np.array([d1v, d2v]),
+        np.array([d2m, d1m]), np.array([d2v, d1v]),
+        bo_2, sigma_form=0.14, rho_form=0.85, n_quad=5,
+    )
+    sr_lgt_gh = 0.5 * (_logit(float(pv[0])) - _logit(float(pv[1])))
+    srgm_diff = sr_lgt_gh - gm_lgt_cal
+
+    shift = (
+        CHALL_RF_BETAS["wt_gm"] * (wt1 - wt2)
+        + CHALL_RF_BETAS["srgm"] * srgm_diff
+        + CHALL_RF_BETAS["deluck"] * (dl1 - dl2)
+    )
+    return float(max(-CHALL_RF_MAX_SHIFT, min(CHALL_RF_MAX_SHIFT, shift)))
+
+
 def price_v7_matchup(
     r1: dict,
     r2: dict,
@@ -915,6 +1030,12 @@ def price_v7_matchup(
     if chall_fatigue_shift != 0.0:
         p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid(_logit(p_win_1) + chall_fatigue_shift)))
 
+    chall_rf_shift = compute_atp_challenger_rf_logit_shift(
+        r1, r2, tour=t_key, surface=s_key, tourney_level=tourney_level, best_of=int(best_of), match_date=match_date
+    )
+    if chall_rf_shift != 0.0:
+        p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid(_logit(p_win_1) + chall_rf_shift)))
+
     base_spw = compute_matchup_base_spw(
         r1, r2, tour=t_key, surface=s_key, tourney_cpi_spw=tourney_cpi_spw, is_indoor=eff_indoor
     )
@@ -940,6 +1061,7 @@ def price_v7_matchup(
         "kalman_blend_applied": bool(wta_kal_blend_used or atp_kal_blend_used),
         "kalman_blend_weight": float(kal_blend_weight),
         "challenger_fatigue_logit_shift": float(chall_fatigue_shift),
+        "challenger_rf_logit_shift": float(chall_rf_shift),
         "exp_total_games": float(sb["exp_total_games"].iloc[0]),
         "p_tiebreak_match": float(sb["p_tiebreak_match"].iloc[0]),
         "p_p1_wins_set": float(sb["p_p1_wins_set"].iloc[0]),
@@ -1194,6 +1316,9 @@ def _load_rich_player_states(
                     for (uid, sf), cnt in s35.groupby(["uid", "_surf_l"]).size().items():
                         s = _st(uid)
                         s[f"surf30_{sf}"] = s.get(f"surf30_{sf}", 0) + int(cnt)
+            del sub
+        del ed
+        gc.collect()
 
     # 2. Set & Game Elo
     cut_sg = pd.Timestamp("2023-01-01")
@@ -1219,6 +1344,8 @@ def _load_rich_player_states(
                     s = _st(uid)
                     s[out_k] = round(float(val), 2)
                     s[f"_dt_{out_k}"] = dt
+            del d, both
+            gc.collect()
 
     # 3. Creative state (rank_points, min_3d, min_14d, serve/return rolling form)
     cp = SCRATCH_DIR / "creative_tennis_features_2010_2026.parquet"
@@ -1249,6 +1376,8 @@ def _load_rich_player_states(
                 s["min_14d_asof"] = round(float(m14), 2)
             if pd.notna(s1) and pd.notna(s2):
                 s["serve_form"] = round(0.6 * float(s1) + 0.4 * float(s2), 4)
+        del cd, both
+        gc.collect()
 
     # Project Elo / Set-Elo / Game-Elo forward to tour as_of_ts via M6 hybrid layoff decay + concave age curve.
     # Layoff dt ALWAYS uses all-surface last match date (`_last_dt`) so active players' off-season
@@ -1691,16 +1820,323 @@ def _compute_causal_fatigue_states(
     return states
 
 
+def _prepare_v7_matches(raw: pd.DataFrame) -> pd.DataFrame:
+    """Memory-lean equivalent of `hm.prepare(raw)` for v7 ratings export.
+
+    Avoids converting string columns to millions of fragmented Python `object` strings
+    and keeps numeric stats in compact float32/int8 dtypes while preserving exact
+    filtering, sorting, and `total_games_w`/`total_games_l` values needed by
+    `ridge_tennis_ratings.prepare_ridge_archive()`.
+    """
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+    df = raw.copy()
+    df["date"] = pd.to_datetime(df["tourney_date"], format="%Y%m%d", errors="coerce")
+    df = df[df["date"].notna()]
+
+    surf = df["surface"].astype(str).str.strip().str.title()
+    df["surface"] = surf.where(surf.isin(hm.SURFACES), "Unknown")
+
+    for side in ("winner", "loser"):
+        df[f"{side}_uid"] = df["tour"].astype(str) + ":" + df[f"{side}_id"].astype("Int64").astype(str)
+    bad_uid = df["winner_uid"].str.contains("<NA>", regex=False) | df["loser_uid"].str.contains("<NA>", regex=False)
+    df = df[~bad_uid]
+
+    sc = df["score"].astype(str)
+    bad_sc = sc.str.contains(r"RET|W/O|DEF|ABD|Walkover|Def\.", case=False, na=False) | (sc.str.strip() == "")
+    df = df[~bad_sc]
+
+    bo = pd.to_numeric(df["best_of"], errors="coerce").fillna(3).astype(np.int8)
+    bo = bo.where(bo.isin([3, 5]), np.int8(3))
+    df["best_of"] = bo
+
+    for col in ("w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon"):
+        df[col] = pd.to_numeric(df[col], errors="coerce").astype(np.float32)
+
+    df["w_won"] = (df["w_1stWon"].fillna(0.0) + df["w_2ndWon"].fillna(0.0)).astype(np.float32)
+    df["l_won"] = (df["l_1stWon"].fillna(0.0) + df["l_2ndWon"].fillna(0.0)).astype(np.float32)
+    df["has_points"] = (
+        df["w_svpt"].notna() & (df["w_svpt"] > 0) & df["l_svpt"].notna() & (df["l_svpt"] > 0)
+    )
+
+    parsed_games = df["score"].astype(str).map(hm.parse_score_games)
+    df["total_games_w"] = np.fromiter((p[0] for p in parsed_games), dtype=np.float32, count=len(df))
+    df["total_games_l"] = np.fromiter((p[1] for p in parsed_games), dtype=np.float32, count=len(df))
+    del parsed_games
+
+    df["_round_rank"] = hm.round_rank(df["round"])
+    df = df.sort_values(["date", "_round_rank"], kind="mergesort", na_position="last").reset_index(drop=True)
+    df = df.drop(columns=["_round_rank", "tourney_date", "winner_id", "loser_id", "w_1stWon", "w_2ndWon", "l_1stWon", "l_2ndWon"], errors="ignore")
+    for cat_c in ("tour", "level_file", "surface", "tourney_level", "round"):
+        if cat_c in df.columns:
+            df[cat_c] = df[cat_c].astype("category")
+    return df
+
+
+def _default_rf_state() -> dict[str, float]:
+    return {
+        "rf_gm_mu": 0.0,
+        "rf_gm_var": 0.015,
+        "rf_sr_a": 0.0,
+        "rf_sr_av": 0.09,
+        "rf_sr_b": 0.0,
+        "rf_sr_bv": 0.09,
+        "rf_deluck_tb_bp": 0.0,
+        "rf_wt_gm_res": 0.0,
+        "rf_wt_days": 0.0,
+    }
+
+
+def _compute_atp_round_flushed_states(
+    as_of_days: int | None = None,
+    min_year: int = 2018,
+    dd_root: Path = DD,
+) -> dict[str, dict[str, float]]:
+    """Compute strictly round-flushed ATP per-player states for D-71 `RF_WT_GM_SRGM_DeL`.
+
+    Uses `base_layer_model.load_all_tiers_live_archive('atp')` (all tiers: Main + Challengers
+    + Quali + Futures + live TML 2026+) and flushes games-Kalman, serve/return-Kalman,
+    TB+BP luck excess, and within-tournament games residual strictly per `(days, tkey, round_ord)`.
+    """
+    df = blm.load_all_tiers_live_archive("atp", dd_root=dd_root, min_year=min_year)
+    if df is None or df.empty:
+        return {}
+    if as_of_days is None:
+        as_of_days = int(df["days"].max())
+    sub = df if int(df["days"].max()) <= as_of_days else df[df["days"] <= as_of_days]
+    if sub.empty:
+        del df
+        gc.collect()
+        return {}
+
+    prior_gm = (0.05, -0.02, -0.09)
+    prior_sr = (0.06, -0.02, -0.10)
+    obs_v_by_p = (0.022, 0.028, 0.042)
+    b0_map = {
+        "hard": _logit(BASE_SPW_BY_TOUR_SURFACE[("atp", "hard")]),
+        "clay": _logit(BASE_SPW_BY_TOUR_SURFACE[("atp", "clay")]),
+        "grass": _logit(BASE_SPW_BY_TOUR_SURFACE[("atp", "grass")]),
+    }
+
+    gm_mu: dict[str, float] = {}
+    gm_p: dict[str, float] = {}
+    gm_d: dict[str, int] = {}
+    sr_a: dict[str, float] = {}
+    sr_av: dict[str, float] = {}
+    sr_b: dict[str, float] = {}
+    sr_bv: dict[str, float] = {}
+    sr_d: dict[str, int] = {}
+    deluck: dict[str, float] = {}
+    deluck_d: dict[str, int] = {}
+    wt_st: dict[str, list[Any]] = {}  # uid -> [tkey, d_start, ng, sum_res]
+
+    days_arr = sub["days"].to_numpy(dtype=np.int32)
+    tkeys = sub["tkey_norm"].to_numpy()
+    rords = sub["round_ord"].to_numpy(dtype=np.int32)
+    surfs = sub["surface_clean"].to_numpy()
+    sprios = sub["src_prio"].to_numpy(dtype=np.int32)
+    bos = sub["best_of_i"].to_numpy(dtype=np.int32)
+    wu = sub["winner_uid"].to_numpy()
+    lu = sub["loser_uid"].to_numpy()
+    scores = sub["score"].to_numpy()
+    w_svpt = sub["w_svpt"].to_numpy(dtype=np.float64)
+    l_svpt = sub["l_svpt"].to_numpy(dtype=np.float64)
+    w_1w = sub["w_1stWon"].to_numpy(dtype=np.float64)
+    l_1w = sub["l_1stWon"].to_numpy(dtype=np.float64)
+    w_2w = sub["w_2ndWon"].to_numpy(dtype=np.float64)
+    l_2w = sub["l_2ndWon"].to_numpy(dtype=np.float64)
+    w_bps = sub["w_bpSaved"].to_numpy(dtype=np.float64)
+    l_bps = sub["l_bpSaved"].to_numpy(dtype=np.float64)
+    w_bpf = sub["w_bpFaced"].to_numpy(dtype=np.float64)
+    l_bpf = sub["l_bpFaced"].to_numpy(dtype=np.float64)
+
+    def _pg(u: str, d: int, pi: int) -> tuple[float, float]:
+        if u in gm_mu:
+            gap = max(0, d - gm_d[u])
+            return (
+                gm_mu[u] * math.exp(-max(0.0, gap - 120.0) / (2.5 * 365.25)),
+                min(0.030, gm_p[u] + 0.000018 * gap) + 0.0003,
+            )
+        return prior_gm[pi], 0.015
+
+    def _ps(u: str, d: int, pi: int) -> tuple[float, float, float, float]:
+        if u in sr_a:
+            gap = max(0, d - sr_d[u])
+            dec = math.exp(-max(0.0, gap - 120.0) / (2.5 * 365.25))
+            return (
+                sr_a[u] * dec,
+                min(0.16, sr_av[u] + 0.00005 * gap),
+                sr_b[u] * dec,
+                min(0.16, sr_bv[u] + 0.00005 * gap),
+            )
+        ps_v = prior_sr[pi]
+        return ps_v, 0.09, -ps_v, 0.09
+
+    pending: list[int] = []
+
+    def _flush() -> None:
+        nonlocal pending
+        for idx in pending:
+            d = int(days_arr[idx])
+            tk = str(tkeys[idx])
+            sf_raw = str(surfs[idx]).lower()
+            sf = "clay" if "clay" in sf_raw else ("grass" if "grass" in sf_raw else "hard")
+            pi = int(sprios[idx])
+            if pi < 0 or pi > 2:
+                pi = 1
+            w = str(wu[idx])
+            l = str(lu[idx])
+            _, wg, lg, ntb_tot, _, iret, iwo = blm.parse_score_full(scores[idx], int(bos[idx]))
+            if iwo:
+                continue
+            tot_g = wg + lg
+            if tot_g >= 4:
+                g_sh = wg / float(tot_g)
+                gmw, vgw = _pg(w, d, pi)
+                gml, vgl = _pg(l, d, pi)
+                pred_g = max(0.15, min(0.85, 0.50 + gmw - gml))
+                err_g = g_sh - pred_g
+                ov = obs_v_by_p[pi] * (2.5 if iret else 1.0)
+                tv = vgw + vgl + ov
+                gm_mu[w] = gmw + (vgw / tv) * err_g
+                gm_mu[l] = gml - (vgl / tv) * err_g
+                gm_p[w] = max(0.0008, vgw * (1.0 - vgw / tv))
+                gm_p[l] = max(0.0008, vgl * (1.0 - vgl / tv))
+                gm_d[w] = d
+                gm_d[l] = d
+                if not iret:
+                    for u, rg in ((w, err_g), (l, -err_g)):
+                        st = wt_st.get(u)
+                        if st is None or st[0] != tk:
+                            wt_st[u] = [tk, d, 1, rg]
+                        else:
+                            st[2] += 1
+                            st[3] += rg
+
+            wsv, lsv = w_svpt[idx], l_svpt[idx]
+            if (
+                not iret
+                and math.isfinite(wsv) and wsv >= 15.0
+                and math.isfinite(lsv) and lsv >= 15.0
+                and math.isfinite(w_1w[idx]) and math.isfinite(w_2w[idx])
+                and math.isfinite(l_1w[idx]) and math.isfinite(l_2w[idx])
+            ):
+                b0 = b0_map[sf]
+                aw, avw, bw, bvw = _ps(w, d, pi)
+                al, avl, bl, bvl = _ps(l, d, pi)
+                spw_w = (w_1w[idx] + w_2w[idx]) / wsv
+                spw_l = (l_1w[idx] + l_2w[idx]) / lsv
+                p1 = _sigmoid(b0 + aw + bl)
+                n1 = min(wsv, 150.0) / 18.0
+                v1 = avw + bvl
+                info1 = n1 * max(0.05, p1 * (1.0 - p1))
+                den1 = 1.0 + v1 * info1
+                e1 = n1 * (spw_w - p1)
+                sr_a[w] = aw + (avw / den1) * e1
+                sr_b[l] = bl + (bvl / den1) * e1
+                sr_av[w] = max(0.003, avw * (1.0 - (avw * info1) / den1))
+                sr_bv[l] = max(0.003, bvl * (1.0 - (bvl * info1) / den1))
+
+                p2 = _sigmoid(b0 + al + bw)
+                n2 = min(lsv, 150.0) / 18.0
+                v2 = avl + bvw
+                info2 = n2 * max(0.05, p2 * (1.0 - p2))
+                den2 = 1.0 + v2 * info2
+                e2 = n2 * (spw_l - p2)
+                sr_a[l] = al + (avl / den2) * e2
+                sr_b[w] = bw + (bvw / den2) * e2
+                sr_av[l] = max(0.003, avl * (1.0 - (avl * info2) / den2))
+                sr_bv[w] = max(0.003, bvw * (1.0 - (bvw * info2) / den2))
+                sr_d[w] = d
+                sr_d[l] = d
+
+                # TB + BP luck excess
+                tb_w = tb_l = 0
+                if ntb_tot > 0 and isinstance(scores[idx], str):
+                    for tok in scores[idx].split():
+                        if tok.startswith("7-6"):
+                            tb_w += 1
+                        elif tok.startswith("6-7"):
+                            tb_l += 1
+                tb_tot = tb_w + tb_l
+                tb_ex = ((tb_w - tb_l) / float(tb_tot)) - (spw_w - spw_l) * 3.0 if tb_tot > 0 else 0.0
+                bp_ex = 0.0
+                bp_n = 0.0
+                if math.isfinite(w_bpf[idx]) and w_bpf[idx] > 0 and math.isfinite(w_bps[idx]):
+                    bp_ex += (w_bps[idx] / w_bpf[idx]) - spw_w
+                    bp_n += 1.0
+                if math.isfinite(l_bpf[idx]) and l_bpf[idx] > 0 and math.isfinite(l_bps[idx]):
+                    bp_ex += (1.0 - l_bps[idx] / l_bpf[idx]) - (1.0 - spw_l)
+                    bp_n += 1.0
+                if bp_n > 0:
+                    bp_ex /= bp_n
+                luck_w = 0.65 * bp_ex + 0.35 * max(-0.5, min(0.5, tb_ex))
+                deluck[w] = 0.88 * deluck.get(w, 0.0) + 0.12 * luck_w
+                deluck[l] = 0.88 * deluck.get(l, 0.0) - 0.12 * luck_w
+                deluck_d[w] = d
+                deluck_d[l] = d
+        pending = []
+
+    prev_k: tuple[int, str, int] | None = None
+    for i in range(len(sub)):
+        ck = (int(days_arr[i]), str(tkeys[i]), int(rords[i]))
+        if prev_k is not None and ck != prev_k:
+            _flush()
+        prev_k = ck
+        pending.append(i)
+    _flush()
+
+    asof_i = int(as_of_days)
+    all_uids = set(gm_mu) | set(sr_a) | set(deluck) | set(wt_st)
+    out: dict[str, dict[str, float]] = {}
+    for u in all_uids:
+        gm_m, gm_v = _pg(u, asof_i, 1)
+        a_v, av_v, b_v, bv_v = _ps(u, asof_i, 1)
+        dl_raw = deluck.get(u, 0.0)
+        dl_gap = max(0, asof_i - deluck_d.get(u, asof_i))
+        dl_asof = dl_raw * math.exp(-dl_gap / CHALL_RF_DELUCK_DECAY_DAYS)
+        ws = wt_st.get(u)
+        if ws is not None and ws[2] > 0:
+            wt_res = ws[3] / (ws[2] + 1.5)
+            wt_day = float(ws[1])
+        else:
+            wt_res = 0.0
+            wt_day = 0.0
+        out[u] = {
+            "rf_gm_mu": round(float(gm_m), 5),
+            "rf_gm_var": round(float(gm_v), 5),
+            "rf_sr_a": round(float(a_v), 5),
+            "rf_sr_av": round(float(av_v), 5),
+            "rf_sr_b": round(float(b_v), 5),
+            "rf_sr_bv": round(float(bv_v), 5),
+            "rf_deluck_tb_bp": round(float(dl_asof), 5),
+            "rf_wt_gm_res": round(float(wt_res), 5),
+            "rf_wt_days": float(wt_day),
+        }
+
+    del df, sub
+    gc.collect()
+    return out
+
+
 def build_v7_ratings_table(
     bridged_df: pd.DataFrame,
     raw_matches: pd.DataFrame | None = None,
+    *,
+    fatigue_states_precomputed: dict[str, dict[str, float | int]] | None = None,
+    freshness_precomputed: dict[str, Any] | None = None,
+    bl_states_precomputed: tuple[dict[str, dict[str, float]], dict[str, dict[str, dict[str, float]]]] | None = None,
+    rf_states_precomputed: dict[str, dict[str, float]] | None = None,
 ) -> pd.DataFrame:
     """Fit latest-date Two-Horizon Ridge BT + Ridge Serve/Return + Online Kalman + Exp A Fatigue + Rich State."""
     updated_at = datetime.now(timezone.utc).isoformat()
     hand_map, age_ref = _load_player_bio_maps()
     dob_days = adp.load_dob_days_map(DD / "raw" / "github", extra_age_ref=age_ref)
-    freshness_src = raw_matches if raw_matches is not None else bridged_df
-    freshness = bridge.compute_feed_freshness(freshness_src)
+    if freshness_precomputed is not None:
+        freshness = freshness_precomputed
+    else:
+        freshness_src = raw_matches if raw_matches is not None else bridged_df
+        freshness = bridge.compute_feed_freshness(freshness_src)
     data_freshness_json = json.dumps(
         {
             "archive_cutoff": freshness["archive_cutoff"],
@@ -1712,10 +2148,13 @@ def build_v7_ratings_table(
         },
         separators=(",", ":"),
     )
-    nm_w = bridged_df[["date", "winner_uid", "winner_name"]].rename(columns={"winner_uid": "uid", "winner_name": "name"})
-    nm_l = bridged_df[["date", "loser_uid", "loser_name"]].rename(columns={"loser_uid": "uid", "loser_name": "name"})
+    max_dt_all = pd.Timestamp(bridged_df["date"].max()) if not bridged_df.empty else pd.Timestamp.now()
+    rec_nm = bridged_df[bridged_df["date"] >= max_dt_all - pd.Timedelta(days=620)]
+    nm_w = rec_nm[["date", "winner_uid", "winner_name"]].rename(columns={"winner_uid": "uid", "winner_name": "name"})
+    nm_l = rec_nm[["date", "loser_uid", "loser_name"]].rename(columns={"loser_uid": "uid", "loser_name": "name"})
     nm_all = pd.concat([nm_w, nm_l], ignore_index=True).sort_values("date")
     uid2name = nm_all.drop_duplicates("uid", keep="last").set_index("uid")["name"].to_dict()
+    del rec_nm, nm_w, nm_l, nm_all
 
     as_of_by_tour: dict[str, pd.Timestamp] = {}
     for tour in ("atp", "wta"):
@@ -1723,17 +2162,31 @@ def build_v7_ratings_table(
         if not sub_t.empty:
             as_of_by_tour[tour] = pd.Timestamp(sub_t["date"].max())
     rich_states = _load_rich_player_states(as_of_by_tour, dob_days=dob_days, elo_fallback_df=bridged_df)
-    fatigue_states = _compute_causal_fatigue_states(
-        raw_matches if raw_matches is not None else bridged_df,
-        as_of_by_tour,
-    )
+    if fatigue_states_precomputed is not None:
+        fatigue_states = fatigue_states_precomputed
+    else:
+        fatigue_states = _compute_causal_fatigue_states(
+            raw_matches if raw_matches is not None else bridged_df,
+            as_of_by_tour,
+        )
     global _LAST_BL_SF_BASES
-    bl_states, _bl_sf_bases = blm.compute_live_base_layer_states(
-        raw_matches=raw_matches if raw_matches is not None else bridged_df,
-        as_of_by_tour=as_of_by_tour,
-        dd_root=DD,
-    )
+    if bl_states_precomputed is not None:
+        bl_states, _bl_sf_bases = bl_states_precomputed
+    else:
+        bl_states, _bl_sf_bases = blm.compute_live_base_layer_states(
+            raw_matches=raw_matches if raw_matches is not None else bridged_df,
+            as_of_by_tour=as_of_by_tour,
+            dd_root=DD,
+        )
     _LAST_BL_SF_BASES = _bl_sf_bases
+    if rf_states_precomputed is not None:
+        rf_states = rf_states_precomputed
+    elif "atp" in as_of_by_tour:
+        atp_asof_d = int((as_of_by_tour["atp"] - pd.Timestamp("1970-01-01")).days)
+        rf_states = _compute_atp_round_flushed_states(as_of_days=atp_asof_d, min_year=2018, dd_root=DD)
+    else:
+        rf_states = {}
+    gc.collect()
 
     rows = []
     for tour in ("atp", "wta"):
@@ -1904,7 +2357,14 @@ def build_v7_ratings_table(
             bls = bl_states.get(uid) or blm.default_player_base_layer_state(tour)
             for bl_col in blm.BL_PLAYER_STATE_COLS:
                 rec_out[bl_col] = float(bls[bl_col])
+            rfs = rf_states.get(uid) if tour == "atp" else None
+            if rfs is None:
+                rfs = _default_rf_state()
+            for rf_col in RF_PLAYER_STATE_COLS:
+                rec_out[rf_col] = float(rfs[rf_col])
             rows.append(rec_out)
+        del sub, prep, prep_pts, snap, sr_snap, kal_states, rec
+        gc.collect()
 
     df_out = pd.DataFrame(rows).sort_values(["tour", "ridge_bt_overall"], ascending=[True, False]).reset_index(drop=True)
     return df_out
@@ -1942,7 +2402,21 @@ def build_tourney_cpi_table(prior_matches: float = 40.0) -> pd.DataFrame:
         d["sets_tot"] = n_sets
         d["tbs_tot"] = n_tbs
         d["tour"] = tour
-        return d[["tour", "tourney_name", "surface", "m_spw", "svpt_tot", "won_tot", "ace_tot", "sets_tot", "tbs_tot"]].dropna(subset=["tourney_name", "surface", "m_spw"])
+        clean = d[["tour", "tourney_name", "surface", "m_spw", "svpt_tot", "won_tot", "ace_tot", "sets_tot", "tbs_tot"]].dropna(
+            subset=["tourney_name", "surface", "m_spw"]
+        )
+        if clean.empty:
+            return pd.DataFrame()
+        clean["surface_l"] = clean["surface"].astype(str).str.lower()
+        return clean.groupby(["tour", "tourney_name", "surface_l"], as_index=False).agg(
+            n_matches=("m_spw", "count"),
+            sum_spw=("m_spw", "sum"),
+            svpt_tot=("svpt_tot", "sum"),
+            won_tot=("won_tot", "sum"),
+            ace_tot=("ace_tot", "sum"),
+            sets_tot=("sets_tot", "sum"),
+            tbs_tot=("tbs_tot", "sum"),
+        )
 
     parts = []
     raw_dir = DD / "raw" / "github"
@@ -1979,15 +2453,15 @@ def build_tourney_cpi_table(prior_matches: float = 40.0) -> pd.DataFrame:
             columns=["tour", "tourney_name", "surface", "n_matches", "cpi_spw_eb", "cpi_spw_delta", "bl_tourney_cpi", "altitude_m", "is_indoor"]
         )
     df = pd.concat(parts, ignore_index=True)
-    df["surface_l"] = df["surface"].astype(str).str.lower()
+    del parts
     sf_tot = df.groupby(["tour", "surface_l"], as_index=False)[["svpt_tot", "won_tot", "ace_tot", "sets_tot", "tbs_tot"]].sum()
     sf_tot["sf_ace"] = np.where(sf_tot["svpt_tot"] > 100, sf_tot["ace_tot"] / sf_tot["svpt_tot"], 0.065)
     sf_tot["sf_spw"] = np.where(sf_tot["svpt_tot"] > 100, sf_tot["won_tot"] / sf_tot["svpt_tot"], 0.61)
     sf_tot["sf_tb"] = np.where(sf_tot["sets_tot"] > 20, sf_tot["tbs_tot"] / sf_tot["sets_tot"], 0.16)
 
     agg = df.groupby(["tour", "tourney_name", "surface_l"], as_index=False).agg(
-        n_matches=("m_spw", "count"),
-        sum_spw=("m_spw", "sum"),
+        n_matches=("n_matches", "sum"),
+        sum_spw=("sum_spw", "sum"),
         svpt_tot=("svpt_tot", "sum"),
         won_tot=("won_tot", "sum"),
         ace_tot=("ace_tot", "sum"),
@@ -2033,6 +2507,8 @@ def _load_atp_futures_matches(min_year: int = 2019, max_year: int = 2025) -> pd.
         "winner_id", "loser_id", "winner_name", "loser_name",
         "w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon",
     ]
+    col_set = set(cols)
+    stat_cols = ("w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon")
     fut_dir = DD / "raw" / "github" / "atp"
     if not fut_dir.exists():
         return pd.DataFrame(columns=cols + ["tour", "level_file"])
@@ -2042,7 +2518,7 @@ def _load_atp_futures_matches(min_year: int = 2019, max_year: int = 2025) -> pd.
         if not (stem_yr.isdigit() and min_year <= int(stem_yr) <= max_year):
             continue
         try:
-            d = pd.read_csv(fp, low_memory=False)
+            d = pd.read_csv(fp, usecols=lambda c: c in col_set, low_memory=False)
         except Exception:
             continue
         if d.empty:
@@ -2050,6 +2526,8 @@ def _load_atp_futures_matches(min_year: int = 2019, max_year: int = 2025) -> pd.
         for c in cols:
             if c not in d.columns:
                 d[c] = np.nan
+        for sc in stat_cols:
+            d[sc] = pd.to_numeric(d[sc], errors="coerce").astype(np.float32)
         d["tour"] = "atp"
         d["level_file"] = "futures"
         frames.append(d[cols + ["tour", "level_file"]])
@@ -2070,6 +2548,8 @@ def _load_wta_itf_matches(min_year: int = 2019, max_year: int = 2025) -> pd.Data
         "winner_id", "loser_id", "winner_name", "loser_name",
         "w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon",
     ]
+    col_set = set(cols)
+    stat_cols = ("w_svpt", "w_1stWon", "w_2ndWon", "l_svpt", "l_1stWon", "l_2ndWon")
     wta_dir = DD / "raw" / "github" / "wta"
     if not wta_dir.exists():
         return pd.DataFrame(columns=cols + ["tour", "level_file"])
@@ -2079,7 +2559,7 @@ def _load_wta_itf_matches(min_year: int = 2019, max_year: int = 2025) -> pd.Data
         if not (stem_yr.isdigit() and min_year <= int(stem_yr) <= max_year):
             continue
         try:
-            d = pd.read_csv(fp, low_memory=False)
+            d = pd.read_csv(fp, usecols=lambda c: c in col_set, low_memory=False)
         except Exception:
             continue
         if d.empty:
@@ -2087,6 +2567,8 @@ def _load_wta_itf_matches(min_year: int = 2019, max_year: int = 2025) -> pd.Data
         for c in cols:
             if c not in d.columns:
                 d[c] = np.nan
+        for sc in stat_cols:
+            d[sc] = pd.to_numeric(d[sc], errors="coerce").astype(np.float32)
         lv = d["tourney_level"].fillna("").astype(str).str.strip().str.upper()
         d["tour"] = "wta"
         d["level_file"] = np.where(lv.isin(WTA_CHALL_QUALI_LEVELS), "lower", "futures")
@@ -2256,34 +2738,77 @@ def ensure_deriv_dispersion_model_json(
 def main() -> None:
     t0 = time.time()
     print("=== Building Dropshotverse v7.2 R1_L2_Offset_Lean Ratings (ATP + WTA) ===", flush=True)
+    # Run base-layer & ATP round-flushed state machines FIRST while RAM is clean (frees
+    # ~350MB archive per tour before bridged_raw is loaded, keeping PeakRSS ~500-550MB).
+    bl_pre = blm.compute_live_base_layer_states(raw_matches=None, as_of_by_tour=None, dd_root=DD)
+    gc.collect()
+    rf_pre = _compute_atp_round_flushed_states(as_of_days=None, min_year=2018, dd_root=DD)
+    gc.collect()
+
+    # When elo_state_snapshot.parquet already exists (standard daily pipeline after regen_elo_raw_with_bridge.py),
+    # v7_ratings only needs matches from 2018+ (Kalman min_year=2018, Ridge 5yr window, Fatigue 600d, active 545d),
+    # cutting archive rows ~4x and peak RSS ~5-8x with exact numerical parity.
+    snap_p = SCRATCH_DIR / "elo_state_snapshot.parquet"
+    load_min_year: int | None = 2018 if snap_p.exists() else None
     try:
-        bridged_raw = bridge.load_matches_with_bridge(hm)
+        bridged_raw = bridge.load_matches_with_bridge(hm, min_year=load_min_year)
     except Exception as exc:
         print(f"  WARN: tennismylife bridge fetch unavailable ({exc}); using local cached archive", flush=True)
-        bridged_raw = hm.load_matches()
+        bridged_raw = hm.load_matches(min_year=load_min_year)
     bridged_raw = _normalize_wta_itf_tiers(bridged_raw)
     has_wta_fut = bool(
         "tour" in bridged_raw.columns
         and "level_file" in bridged_raw.columns
         and ((bridged_raw["tour"].astype(str).str.lower() == "wta") & (bridged_raw["level_file"].astype(str).str.lower() == "futures")).any()
     )
+    extra_parts: list[pd.DataFrame] = [bridged_raw]
     if not has_wta_fut:
         wta_itf = _load_wta_itf_matches(min_year=2019)
         if not wta_itf.empty:
             print(f"  Appended {len(wta_itf):,} WTA Quali/125/ITF rows (2019+) for lower-tier coverage", flush=True)
-            bridged_raw = pd.concat([bridged_raw, wta_itf], ignore_index=True)
+            extra_parts.append(wta_itf)
     atp_fut = _load_atp_futures_matches(min_year=2019)
     if not atp_fut.empty:
         print(f"  Appended {len(atp_fut):,} ATP ITF Futures rows (2019+) for lower-tier coverage", flush=True)
-        bridged_raw = pd.concat([bridged_raw, atp_fut], ignore_index=True)
-    bridged_df, _ = hm.prepare(bridged_raw)
+        extra_parts.append(atp_fut)
+    if len(extra_parts) > 1:
+        bridged_raw = pd.concat(extra_parts, ignore_index=True)
+    del extra_parts
+    gc.collect()
+
     freshness = bridge.compute_feed_freshness(bridged_raw)
     print(f"  [FRESHNESS] max_dates={freshness['max_dates']} rows_2026+={freshness['rows_2026_plus']}", flush=True)
     for tier_key in ("atp_tour", "atp_lower", "wta_tour", "wta_lower"):
         md = freshness["max_dates"].get(tier_key)
         if md is None or md <= "2026-06-05":
             print(f"  WARN: feed {tier_key} appears stale (max_date={md}); check live TML / WTA API feeds", flush=True)
-    v7_df = build_v7_ratings_table(bridged_df, raw_matches=bridged_raw)
+
+    # Compute causal fatigue states (needs raw RETs/WOs) BEFORE filtering and freeing bridged_raw
+    as_of_raw: dict[str, pd.Timestamp] = {}
+    for tour in ("atp", "wta"):
+        m_dt = pd.to_datetime(
+            bridged_raw.loc[bridged_raw["tour"].astype(str).str.lower() == tour, "tourney_date"].astype(str).str.slice(0, 8),
+            format="%Y%m%d",
+            errors="coerce",
+        ).max()
+        if pd.notna(m_dt):
+            as_of_raw[tour] = pd.Timestamp(m_dt)
+    fatigue_states = _compute_causal_fatigue_states(bridged_raw, as_of_raw)
+
+    bridged_df = _prepare_v7_matches(bridged_raw)
+    del bridged_raw
+    gc.collect()
+
+    v7_df = build_v7_ratings_table(
+        bridged_df,
+        raw_matches=None,
+        fatigue_states_precomputed=fatigue_states,
+        freshness_precomputed=freshness,
+        bl_states_precomputed=bl_pre,
+        rf_states_precomputed=rf_pre,
+    )
+    del bridged_df, fatigue_states, bl_pre, rf_pre
+    gc.collect()
 
     for tour in ("atp", "wta"):
         sub = v7_df[v7_df["tour"] == tour]
@@ -2298,6 +2823,9 @@ def main() -> None:
         bl_cov = float((sub["bl_has_state"] >= 0.5).mean())
         if bl_bad > 0:
             raise SystemExit(f"v7_ratings base-layer NaN/Inf FAIL: {tour} bl_bad={bl_bad}")
+        rf_bad = int(sum((~np.isfinite(sub[c].to_numpy(dtype=float))).sum() for c in RF_PLAYER_STATE_COLS))
+        if rf_bad > 0:
+            raise SystemExit(f"v7_ratings D-71 RF NaN/Inf FAIL: {tour} rf_bad={rf_bad}")
         if bl_cov < 0.85:
             raise SystemExit(f"v7_ratings base-layer coverage FAIL: {tour} bl_cov={100*bl_cov:.1f}% < 85%")
         asof_s = pd.to_datetime(sub["ratings_as_of"], errors="coerce")

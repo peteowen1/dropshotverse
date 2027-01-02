@@ -247,3 +247,16 @@ Structured scientific ledger of strictly out-of-sample (OOS) match-prediction ex
   - Label-blind point-level `SPW` persistence above `hierarchical_model.py` (`n=8,754` server→returner obs): `same_res -> cur_same_res` `r=+0.0079 (p=0.461)` (`dec365` worse at `r=-0.0012`); symmetric serve-sum residual `r=+0.0034 (p=0.752)` (`r=+0.0081, p=0.580` vs `obs_avg_spw - hier_avg_spw`).
   - Negative control verified: zero tilt / code-violation adjustments in live or pre-match code — do not add. **Verdict: NO-SHIP (`D-74`), skip `tune_scratch/` retrain.**
 
+### 2027-01-02 (Session 2) - Reproducible D-71 Round-Flushed ATP Calibration & Live Schema Wiring (`D-75`)
+
+- **Script:** `dropshotdata/scripts/exp_d71_round_flushed_oos.py` (`290,570` ATP all-tier matches `2016-01-04..2026-12-13`, strictly `Tune < 2025-07-01` -> `Locked Holdout >= 2025-07-01`, `2027` untouched, standardized 2x mirrored Ridge `lam_std`, 2,000-resample paired bootstrap CIs).
+- **Track 1 — Pure ATP Challengers (`tourney_level == 'C'`, `TUNE n=49,166 -> LOCKED ALL n=13,152 / BF Close n=3,688 / BF Balanced Open n=3,131`) — `SHIPPED`:**
+  - Tune betas (`gm_scale=1.8120`): `wt_gm=+1.05709`, `srgm=-0.07626`, `deluck=-1.66458`.
+  - Monotonic gains across all 3 Locked Holdout cuts:
+    - `RF_WT_GM_only`: ALL `-6.72 bps (p=0.0005)`, BF Close `-10.03 bps (p=0.0059)`, BF Open `-9.34 bps (p=0.0185, 2%qK +2.32%)`.
+    - `RF_WT_GM_SRGM`: ALL `-7.35 bps (p=0.0010)`, BF Close `-10.61 bps (p=0.0129)`, BF Open `-11.60 bps (p=0.0122, 2%qK +2.64%)`.
+    - **`RF_WT_GM_SRGM_DeL`:** **ALL `-16.84 bps ([-24.9, -9.0], p<1e-4)`**, **BF Close `-21.59 bps ([-36.9, -5.6], p=0.0059)`**, **BF Balanced Open `-21.54 bps ([-38.7, -5.6], p=0.0111, 2%qK +2.95% / 6%qK +2.42%)`**.
+  - Wired 9 `rf_*` schema columns into `v7_ratings.parquet` (`130` cols) and `compute_atp_challenger_rf_logit_shift()` into `price_v7_matchup()` (strictly ATP Challengers, `<=10d` same-event expiry, `<1e-12` swap antisymmetry).
+- **Track 2 — ATP Main Tour `RF_WT_Ace_RPW` on TRUE `B5` (`TUNE n=13,612 -> LOCKED n=1,015` ALL / `795` PS / `311` BF) — `REJECTED (NO-SHIP)`:**
+  - `M1->M2+` Ace persistence confirmed (`r=+0.0865, p=5.04e-33` Main; `r=+0.1368, p=4.45e-248` Chall), but standardized Ridge (`wt_ace=+1.56382, wt_rpw=-0.19631`) regressed on Locked Holdout `B5` (`ALL +1.42 bps p=0.77`, `PS +3.18 bps p=0.59`, `BF +9.77 bps p=0.22`) -> not wired.
+
