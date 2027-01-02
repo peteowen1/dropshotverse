@@ -224,6 +224,39 @@ CHALL_V5_PLAYER_STATE_COLS: tuple[str, ...] = (
     "ch5_m14",
     "ch5_prev_ret",
 )
+
+# D-79 WTA-lower-tier-only (125K + Qualifiers) v5 Ridge model (exact WTA mirror of D-76;
+# calibrated strictly on Tune < 2025-07-01 n=149,194 matches in `exp_d79_wta_v5_oos.py`;
+# Locked Holdout >= 2025-07-01: ALL n=14,962 -132.9 bps t=-7.42 p=1.17e-13;
+# Betfair 2023-26 ALL Close n=8,208 -89.6 bps p=2.72e-5, Open n=7,058 -96.9 bps,
+# 2%qK +0.98% -> +2.56%, 6%AU qK -0.48% -> +1.58%; Locked Betfair 6%AU qK -1.18% -> +0.30%).
+WTA_V5_BETAS: dict[str, float] = {
+    "kal_lgt": -0.182971,
+    "kal_surf": -0.020790,
+    "ka_lgt": 0.056438,
+    "ka_surf": 0.110016,
+    "ks_lgt": 0.114362,
+    "mom_kal": -0.118234,
+    "gm_diff": 6.716706,
+    "wt_gm": 0.350844,
+    "lpts_diff": 0.074797,
+    "has_rk": 0.056335,
+    "rk_mom90": -0.004149,
+    "rk_best": 0.064952,
+    "rk_off": 0.033571,
+    "age_diff": -0.028767,
+    "y20_diff": 0.129535,
+    "o31_diff": 0.023098,
+    "n_pr_log": 0.112315,
+    "n_sf_log": 0.105846,
+    "ld_diff": 0.033213,
+    "l60_diff": -0.328901,
+    "prev_ret": -0.309994,
+    "att_ka": 0.323284,
+    "att_kal": 0.057854,
+    "hv_lpts": -0.211573,
+    "hv_y20": -0.133576,
+}
 FATIGUE_ROUND_ORDER: dict[str, int] = {
     "Q1": 1, "Q2": 2, "Q3": 3, "Q4": 4, "Q5": 5,
     "ER": 6, "RR": 8,
@@ -967,6 +1000,144 @@ def compute_atp_challenger_rf_logit_shift(
     return float(max(-CHALL_RF_MAX_SHIFT, min(CHALL_RF_MAX_SHIFT, shift)))
 
 
+def compute_wta_lower_v5_logit(
+    r1: dict,
+    r2: dict,
+    tour: str = "wta",
+    surface: str = "Hard",
+    tourney_level: str = "C",
+    match_date: str | pd.Timestamp | None = None,
+) -> float | None:
+    """Compute D-79 WTA-125K/Quali-only v5 Ridge logit (exact < 1e-12 P1 <-> P2 antisymmetry).
+
+    Active ONLY when `tour == 'wta'`, `tourney_level in WTA_LOWER_PRICING_LEVELS`, and both
+    player dicts carry `ch5_has_state >= 0.5`. Returns `None` otherwise so callers fall back
+    cleanly to D-66 WTA Kalman blend.
+    """
+    if str(tour or "").strip().lower() != "wta":
+        return None
+    if str(tourney_level or "").strip().upper() not in WTA_LOWER_PRICING_LEVELS:
+        return None
+    if _f(r1.get("ch5_has_state"), 0.0) < 0.5 or _f(r2.get("ch5_has_state"), 0.0) < 0.5:
+        return None
+
+    s_key = str(surface or "Hard").strip().lower()
+    if s_key not in ("hard", "clay", "grass"):
+        s_key = "hard"
+    t0_ep = pd.Timestamp("1970-01-01")
+    m_ts = pd.to_datetime(match_date, errors="coerce") if match_date is not None else pd.NaT
+    if pd.notna(m_ts) and getattr(m_ts, "tzinfo", None) is not None:
+        m_ts = m_ts.tz_localize(None)
+    m_days = float((m_ts - t0_ep).days) if pd.notna(m_ts) else float("nan")
+
+    def _p_state(r: dict) -> dict[str, float]:
+        asof = pd.to_datetime(r.get("ratings_as_of"), errors="coerce")
+        if pd.notna(asof) and getattr(asof, "tzinfo", None) is not None:
+            asof = asof.tz_localize(None)
+        if pd.notna(m_ts) and pd.notna(asof):
+            dt = max(0.0, float((m_ts - asof).days))
+            ref_days = m_days
+        elif pd.notna(asof):
+            dt = 0.0
+            ref_days = float((asof - t0_ep).days)
+        else:
+            dt = 0.0
+            ref_days = float((pd.Timestamp.now() - t0_ep).days)
+
+        dob_d = _f(r.get("ch5_dob_days"), float("nan"))
+        if math.isfinite(dob_d) and dob_d > -10000.0:
+            age_v = max(13.0, min(55.0, (ref_days - dob_d) / 365.25))
+        else:
+            age_v = max(13.0, min(55.0, _f(r.get("age"), 23.5)))
+
+        mult_age = 2.3 if age_v < 20.0 else (1.4 if age_v < 22.5 else 1.0)
+        k_mu = _f(r.get("kal_mu"), -0.25)
+        k_smu = _f(r.get(f"kal_surf_{s_key}"), k_mu)
+        ka_mu = _f(r.get("ch5_ka_mu"), k_mu)
+        ka_smu = _f(r.get(f"ch5_ka_{s_key}"), ka_mu)
+        ka_var = min(1.25, max(0.03, _f(r.get("ch5_ka_var"), 0.25)) + 0.00055 * mult_age * dt) + 0.008 * mult_age
+        ks_mu = _f(r.get("ch5_ks_mu"), ka_mu)
+
+        dec_long = math.exp(-max(0.0, dt - 120.0) / (2.5 * 365.25))
+        gm_m = _f(r.get("rf_gm_mu"), -0.02) * dec_long
+        wt_gm = _f(r.get("rf_wt_gm_res"), 0.0)
+        wt_d = _f(r.get("rf_wt_days"), 0.0)
+        if wt_gm != 0.0 and wt_d > 0.0:
+            if math.isfinite(m_days):
+                gap_wt = m_days - wt_d
+                if gap_wt < -1.0 or gap_wt > CHALL_RF_WT_WINDOW_DAYS:
+                    wt_gm = 0.0
+            elif dt > CHALL_RF_WT_WINDOW_DAYS:
+                wt_gm = 0.0
+        else:
+            wt_gm = 0.0
+
+        lpts = max(0.0, _f(r.get("ch5_lpts"), 0.0))
+        if lpts <= 0.0:
+            rp_fb = _f(r.get("rank_points"), 0.0)
+            if rp_fb > 0.0:
+                lpts = math.log1p(rp_fb)
+        rk_mom90 = _f(r.get("ch5_rk_mom90"), 0.0)
+        rk_best = max(lpts, _f(r.get("ch5_rk_best"), lpts))
+        n_pr = max(0.0, _f(r.get("ch5_n_prior"), _f(r.get("n_prior"), 0.0)))
+        n_sf = max(0.0, _f(r.get(f"ch5_n_{s_key}"), 0.0))
+        dsl = min(365.0, max(0.0, _f(r.get("days_since_last"), 14.0) + dt))
+        prev_ret_raw = 1.0 if _f(r.get("ch5_prev_ret"), _f(r.get("prev_retired"), 0.0)) >= 0.5 else 0.0
+
+        return {
+            "k_mu": k_mu, "k_smu": k_smu,
+            "ka_mu": ka_mu, "ka_smu": ka_smu, "ka_var": ka_var, "ks_mu": ks_mu,
+            "gm_m": gm_m, "wt_gm": wt_gm,
+            "lpts": lpts, "has_rk": 1.0 if lpts > 0.5 else 0.0, "rk_mom90": rk_mom90,
+            "rk_best": rk_best, "rk_off": rk_best - lpts,
+            "age": age_v, "y20": max(0.0, 20.0 - age_v), "o31": max(0.0, age_v - 31.0),
+            "n_pr_log": math.log1p(n_pr), "n_sf_log": math.log1p(n_sf),
+            "ld": math.log1p(dsl), "l60": 1.0 if dsl >= 60.0 else 0.0, "prev_ret": prev_ret_raw,
+        }
+
+    s1 = _p_state(r1)
+    s2 = _p_state(r2)
+    kal_lgt = 0.78 * (s1["k_mu"] - s2["k_mu"]) + 0.22 * (s1["k_smu"] - s2["k_smu"])
+    ka_lgt = 0.78 * (s1["ka_mu"] - s2["ka_mu"]) + 0.22 * (s1["ka_smu"] - s2["ka_smu"])
+    ks_lgt = s1["ks_mu"] - s2["ks_mu"]
+    att = 1.0 / math.sqrt(1.0 + 0.8 * (s1["ka_var"] + s2["ka_var"]))
+    hv = max(0.0, min(2.0, (s1["ka_var"] + s2["ka_var"]) - 0.35))
+    lpts_diff = s1["lpts"] - s2["lpts"]
+    y20_diff = s1["y20"] - s2["y20"]
+
+    feats = {
+        "kal_lgt": kal_lgt,
+        "kal_surf": s1["k_smu"] - s2["k_smu"],
+        "ka_lgt": ka_lgt,
+        "ka_surf": s1["ka_smu"] - s2["ka_smu"],
+        "ks_lgt": ks_lgt,
+        "mom_kal": ka_lgt - ks_lgt,
+        "gm_diff": s1["gm_m"] - s2["gm_m"],
+        "wt_gm": s1["wt_gm"] - s2["wt_gm"],
+        "lpts_diff": lpts_diff,
+        "has_rk": s1["has_rk"] - s2["has_rk"],
+        "rk_mom90": s1["rk_mom90"] - s2["rk_mom90"],
+        "rk_best": s1["rk_best"] - s2["rk_best"],
+        "rk_off": s1["rk_off"] - s2["rk_off"],
+        "age_diff": s1["age"] - s2["age"],
+        "y20_diff": y20_diff,
+        "o31_diff": s1["o31"] - s2["o31"],
+        "n_pr_log": s1["n_pr_log"] - s2["n_pr_log"],
+        "n_sf_log": s1["n_sf_log"] - s2["n_sf_log"],
+        "ld_diff": s1["ld"] - s2["ld"],
+        "l60_diff": s1["l60"] - s2["l60"],
+        "prev_ret": s1["prev_ret"] - s2["prev_ret"],
+        "att_ka": ka_lgt * att,
+        "att_kal": kal_lgt * att,
+        "hv_lpts": lpts_diff * hv,
+        "hv_y20": y20_diff * hv,
+    }
+    lgt = sum(WTA_V5_BETAS[k] * feats[k] for k in WTA_V5_BETAS)
+    if not math.isfinite(lgt):
+        return None
+    return float(max(-9.0, min(9.0, lgt)))
+
+
 def compute_atp_challenger_v5_logit(
     r1: dict,
     r2: dict,
@@ -1322,6 +1493,20 @@ def price_v7_matchup(
         engine = "chall_v5_ridge"
         chall_v5_applied = True
 
+    wta_v5_applied = False
+    wta_v5_lgt = compute_wta_lower_v5_logit(
+        r1,
+        r2,
+        tour=t_key,
+        surface=s_key,
+        tourney_level=tourney_level,
+        match_date=match_date,
+    )
+    if wta_v5_lgt is not None:
+        p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid(wta_v5_lgt)))
+        engine = "wta_v5_ridge"
+        wta_v5_applied = True
+
     base_spw = compute_matchup_base_spw(
         r1, r2, tour=t_key, surface=s_key, tourney_cpi_spw=tourney_cpi_spw, is_indoor=eff_indoor
     )
@@ -1349,6 +1534,7 @@ def price_v7_matchup(
         "challenger_fatigue_logit_shift": float(chall_fatigue_shift),
         "challenger_rf_logit_shift": float(chall_rf_shift),
         "challenger_v5_applied": bool(chall_v5_applied),
+        "wta_v5_applied": bool(wta_v5_applied),
         "exp_total_games": float(sb["exp_total_games"].iloc[0]),
         "p_tiebreak_match": float(sb["p_tiebreak_match"].iloc[0]),
         "p_p1_wins_set": float(sb["p_p1_wins_set"].iloc[0]),
@@ -2191,13 +2377,15 @@ def _default_rf_state() -> dict[str, float]:
     }
 
 
-def _load_atp_dob_and_rankings_for_v5(
+def _load_tour_dob_and_rankings_for_v5(
+    tour: str = "atp",
     dd_root: Path = DD,
 ) -> tuple[dict[str, int], dict[str, tuple[list[int], list[float], list[float]]]]:
-    """Load ATP DOB epoch days (`atp_players.csv`) and causal ATP rankings index (`atp_rankings_*.csv`)."""
-    raw_atp = dd_root / "raw" / "github" / "atp"
+    """Load tour DOB epoch days (`{tour}_players.csv`) and causal rankings index (`{tour}_rankings_*.csv`)."""
+    t_key = "wta" if str(tour or "atp").strip().lower() == "wta" else "atp"
+    raw_dir = dd_root / "raw" / "github" / t_key
     dob_map: dict[str, int] = {}
-    p_fp = raw_atp / "atp_players.csv"
+    p_fp = raw_dir / f"{t_key}_players.csv"
     if p_fp.exists():
         try:
             pdf = pd.read_csv(p_fp, usecols=["player_id", "dob"], low_memory=False)
@@ -2210,15 +2398,15 @@ def _load_atp_dob_and_rankings_for_v5(
             pids = pdf["player_id"].astype(str).str.replace(r"\.0$", "", regex=True)
             for pid, dv in zip(pids, days):
                 if pd.notna(dv):
-                    dob_map[f"atp:{pid}"] = int(dv)
+                    dob_map[f"{t_key}:{pid}"] = int(dv)
             del pdf, dt, days, pids
         except Exception:
             pass
 
     rk_idx: dict[str, tuple[list[int], list[float], list[float]]] = {}
     parts = []
-    for fn in ("atp_rankings_10s.csv", "atp_rankings_20s.csv", "atp_rankings_current.csv"):
-        fp = raw_atp / fn
+    for fn in (f"{t_key}_rankings_10s.csv", f"{t_key}_rankings_20s.csv", f"{t_key}_rankings_current.csv"):
+        fp = raw_dir / fn
         if fp.exists():
             try:
                 parts.append(pd.read_csv(fp, usecols=["ranking_date", "player", "points"], low_memory=False))
@@ -2228,7 +2416,7 @@ def _load_atp_dob_and_rankings_for_v5(
         rk = pd.concat(parts, ignore_index=True)
         dt = pd.to_datetime(rk["ranking_date"].astype(str).str[:8], format="%Y%m%d", errors="coerce")
         rk["day"] = (dt - pd.Timestamp("1970-01-01")).dt.days
-        rk["uid"] = "atp:" + rk["player"].astype(str).str.replace(r"\.0$", "", regex=True)
+        rk["uid"] = f"{t_key}:" + rk["player"].astype(str).str.replace(r"\.0$", "", regex=True)
         rk["lpts"] = np.log1p(pd.to_numeric(rk["points"], errors="coerce").fillna(0.0).clip(lower=0.0))
         rk = rk[rk["day"].notna() & (rk["day"] >= 16436)].sort_values(["uid", "day"])
         rk = rk.drop_duplicates(subset=["uid", "day"], keep="last")
@@ -2245,6 +2433,13 @@ def _load_atp_dob_and_rankings_for_v5(
         del rk, parts
         gc.collect()
     return dob_map, rk_idx
+
+
+def _load_atp_dob_and_rankings_for_v5(
+    dd_root: Path = DD,
+) -> tuple[dict[str, int], dict[str, tuple[list[int], list[float], list[float]]]]:
+    """Backward-compatible wrapper for ATP DOB & rankings loader."""
+    return _load_tour_dob_and_rankings_for_v5(tour="atp", dd_root=dd_root)
 
 
 def _lookup_causal_rk(
@@ -2265,18 +2460,21 @@ def _lookup_causal_rk(
     return lp_now, lp_now - lp_90, rmax[pos]
 
 
-def _compute_atp_round_flushed_states(
+def _compute_tour_round_flushed_states(
+    tour: str = "atp",
     as_of_days: int | None = None,
     min_year: int = 2018,
     dd_root: Path = DD,
 ) -> dict[str, dict[str, float]]:
-    """Compute strictly round-flushed ATP per-player states for D-71 `RF_WT_GM_SRGM_DeL`.
+    """Compute strictly round-flushed per-player states for D-71/D-76 (ATP) & D-79 (WTA v5).
 
-    Uses `base_layer_model.load_all_tiers_live_archive('atp')` (all tiers: Main + Challengers
-    + Quali + Futures + live TML 2026+) and flushes games-Kalman, serve/return-Kalman,
-    TB+BP luck excess, and within-tournament games residual strictly per `(days, tkey, round_ord)`.
+    Uses `base_layer_model.load_all_tiers_live_archive(tour)` (all tiers: Main + Challengers/125K
+    + Quali + Futures/ITF + live TML 2026+) and flushes games-Kalman, serve/return-Kalman,
+    TB+BP luck excess, within-tournament games residual, and Age-Adaptive + Rank-Prior Kalman
+    strictly per `(days, tkey, round_ord)`.
     """
-    df = blm.load_all_tiers_live_archive("atp", dd_root=dd_root, min_year=min_year)
+    t_key = "wta" if str(tour or "atp").strip().lower() == "wta" else "atp"
+    df = blm.load_all_tiers_live_archive(t_key, dd_root=dd_root, min_year=min_year)
     if df is None or df.empty:
         return {}
     if as_of_days is None:
@@ -2291,9 +2489,9 @@ def _compute_atp_round_flushed_states(
     prior_sr = (0.06, -0.02, -0.10)
     obs_v_by_p = (0.022, 0.028, 0.042)
     b0_map = {
-        "hard": _logit(BASE_SPW_BY_TOUR_SURFACE[("atp", "hard")]),
-        "clay": _logit(BASE_SPW_BY_TOUR_SURFACE[("atp", "clay")]),
-        "grass": _logit(BASE_SPW_BY_TOUR_SURFACE[("atp", "grass")]),
+        "hard": _logit(BASE_SPW_BY_TOUR_SURFACE[(t_key, "hard")]),
+        "clay": _logit(BASE_SPW_BY_TOUR_SURFACE[(t_key, "clay")]),
+        "grass": _logit(BASE_SPW_BY_TOUR_SURFACE[(t_key, "grass")]),
     }
 
     gm_mu: dict[str, float] = {}
@@ -2308,8 +2506,11 @@ def _compute_atp_round_flushed_states(
     deluck_d: dict[str, int] = {}
     wt_st: dict[str, list[Any]] = {}  # uid -> [tkey, d_start, ng, sum_res]
 
-    # D-76 Challengers v5 states tracked in the exact same single round-flushed pass
-    dob_map, rk_idx = _load_atp_dob_and_rankings_for_v5(dd_root=dd_root)
+    # D-76 (ATP) / D-79 (WTA) v5 states tracked in the exact same single round-flushed pass
+    dob_map, rk_idx = _load_tour_dob_and_rankings_for_v5(tour=t_key, dd_root=dd_root)
+    young_cut1 = 20.0 if t_key == "wta" else 20.5
+    young_cut2 = 22.5 if t_key == "wta" else 23.0
+    default_age = 23.5 if t_key == "wta" else 24.5
     prior_ka_by_p = (0.40, -0.25, -0.95)
     ka_mu: dict[str, float] = {}
     ka_p: dict[str, float] = {}
@@ -2371,11 +2572,11 @@ def _compute_atp_round_flushed_states(
             a = (d - dob) / 365.25
             if 13.0 <= a <= 55.0:
                 return a
-        return 24.5
+        return default_age
 
     def _p_ka(u: str, d: int, pi: int, sf: str) -> tuple[float, float, float]:
         age_v = _age_at(u, d)
-        mult = 2.3 if age_v < 20.5 else (1.4 if age_v < 23.0 else 1.0)
+        mult = 2.3 if age_v < young_cut1 else (1.4 if age_v < young_cut2 else 1.0)
         if u in ka_mu:
             m = ka_mu[u]
             pv = min(1.25, ka_p[u] + 0.00055 * mult * max(0, d - ka_d[u])) + 0.008 * mult
@@ -2384,7 +2585,7 @@ def _compute_atp_round_flushed_states(
             if lp_u > 0.5:
                 m = -0.95 + 0.26 * lp_u
             else:
-                m = prior_ka_by_p[pi] + (0.25 if age_v < 20.5 and pi == 1 else 0.0)
+                m = prior_ka_by_p[pi] + (0.25 if age_v < young_cut1 and pi == 1 else 0.0)
             pv = 0.65
         return m, pv, ka_smu.get((u, sf), m)
 
@@ -2618,6 +2819,15 @@ def _compute_atp_round_flushed_states(
     return out
 
 
+def _compute_atp_round_flushed_states(
+    as_of_days: int | None = None,
+    min_year: int = 2018,
+    dd_root: Path = DD,
+) -> dict[str, dict[str, float]]:
+    """Backward-compatible wrapper for ATP round-flushed states."""
+    return _compute_tour_round_flushed_states(tour="atp", as_of_days=as_of_days, min_year=min_year, dd_root=dd_root)
+
+
 def build_v7_ratings_table(
     bridged_df: pd.DataFrame,
     raw_matches: pd.DataFrame | None = None,
@@ -2680,11 +2890,14 @@ def build_v7_ratings_table(
     _LAST_BL_SF_BASES = _bl_sf_bases
     if rf_states_precomputed is not None:
         rf_states = rf_states_precomputed
-    elif "atp" in as_of_by_tour:
-        atp_asof_d = int((as_of_by_tour["atp"] - pd.Timestamp("1970-01-01")).days)
-        rf_states = _compute_atp_round_flushed_states(as_of_days=atp_asof_d, min_year=2018, dd_root=DD)
     else:
         rf_states = {}
+        for t_rf in ("atp", "wta"):
+            if t_rf in as_of_by_tour:
+                t_asof_d = int((as_of_by_tour[t_rf] - pd.Timestamp("1970-01-01")).days)
+                rf_states.update(
+                    _compute_tour_round_flushed_states(tour=t_rf, as_of_days=t_asof_d, min_year=2018, dd_root=DD)
+                )
     gc.collect()
 
     rows = []
@@ -2856,7 +3069,7 @@ def build_v7_ratings_table(
             bls = bl_states.get(uid) or blm.default_player_base_layer_state(tour)
             for bl_col in blm.BL_PLAYER_STATE_COLS:
                 rec_out[bl_col] = float(bls[bl_col])
-            rfs = rf_states.get(uid) if tour == "atp" else None
+            rfs = rf_states.get(uid)
             if rfs is None:
                 rfs = _default_rf_state()
             for rf_col in RF_PLAYER_STATE_COLS:
@@ -3228,8 +3441,25 @@ def ensure_deriv_dispersion_model_json(
     out_obj = json.loads(json.dumps(model_json))
     if "surface_groups" not in out_obj:
         out_obj["surface_groups"] = {k: dict(v) for k, v in ddm.DEFAULT_SURFACE_GROUPS.items()}
-    if "market_anchored_groups" not in out_obj:
+    ma_g = out_obj.get("market_anchored_groups")
+    if not isinstance(ma_g, dict):
         out_obj["market_anchored_groups"] = {k: dict(v) for k, v in ddm.DEFAULT_MARKET_ANCHORED_GROUPS.items()}
+    else:
+        for k, v in ddm.DEFAULT_MARKET_ANCHORED_GROUPS.items():
+            if k not in ma_g:
+                ma_g[k] = dict(v)
+    if "tier_groups" not in out_obj:
+        out_obj["tier_groups"] = {k: dict(v) for k, v in ddm.DEFAULT_TIER_GROUPS.items()}
+    if "base_spw_challenger" not in out_obj:
+        out_obj["base_spw_challenger"] = {
+            f"{t}_{s}": float(v) for (t, s), v in ddm.BASE_SPW_BY_TOUR_SURFACE_CHALLENGER.items()
+        }
+    if "indoor_hard_venue_spw" not in out_obj:
+        out_obj["indoor_hard_venue_spw"] = dict(ddm.DEFAULT_INDOOR_HARD_VENUE_SPW)
+    if "clay_venue_spw" not in out_obj:
+        out_obj["clay_venue_spw"] = {t: dict(m) for t, m in ddm.DEFAULT_CLAY_VENUE_SPW.items()}
+    if "clay_weather_spw_weights" not in out_obj:
+        out_obj["clay_weather_spw_weights"] = {t: dict(m) for t, m in ddm.DEFAULT_CLAY_WEATHER_SPW_WEIGHTS.items()}
     out_obj["updated_at"] = datetime.now(timezone.utc).isoformat()
     try:
         ddm.validate_deriv_dispersion_model_json(out_obj)
@@ -3243,11 +3473,13 @@ def ensure_deriv_dispersion_model_json(
 def main() -> None:
     t0 = time.time()
     print("=== Building Dropshotverse v7.2 R1_L2_Offset_Lean Ratings (ATP + WTA) ===", flush=True)
-    # Run base-layer & ATP round-flushed state machines FIRST while RAM is clean (frees
-    # ~350MB archive per tour before bridged_raw is loaded, keeping PeakRSS ~500-550MB).
+    # Run base-layer & ATP+WTA round-flushed state machines FIRST while RAM is clean (frees
+    # ~350MB archive per tour before bridged_raw is loaded, keeping PeakRSS ~500-650MB).
     bl_pre = blm.compute_live_base_layer_states(raw_matches=None, as_of_by_tour=None, dd_root=DD)
     gc.collect()
-    rf_pre = _compute_atp_round_flushed_states(as_of_days=None, min_year=2018, dd_root=DD)
+    rf_pre = _compute_tour_round_flushed_states(tour="atp", as_of_days=None, min_year=2018, dd_root=DD)
+    gc.collect()
+    rf_pre.update(_compute_tour_round_flushed_states(tour="wta", as_of_days=None, min_year=2018, dd_root=DD))
     gc.collect()
 
     # When elo_state_snapshot.parquet already exists (standard daily pipeline after regen_elo_raw_with_bridge.py),

@@ -118,3 +118,77 @@ def attach_tennis_weather_features(
     out["sw_wind_disruption"] = wh["wind_disruption"].to_numpy(dtype=float)
     out["sw_heat_stress_c"] = wh["heat_stress_c"].to_numpy(dtype=float)
     return out
+
+
+# D-78: Strictly pre-holdout (<= 2024) within-venue Clay SPW weather response weights.
+# Verified OOS (Locked 2025-2026 Clay SPW RMSE: ATP 0.04884 -> 0.04630 venue -> 0.04615 +wx;
+# WTA 0.04884 -> 0.04800 -> 0.04777; within-venue carry_index r=+0.0806 p=1.2e-4,
+# temp_mean r=+0.0711 p=6.9e-4, wind r=-0.0577 ATP / -0.0584 WTA).
+CLAY_WEATHER_SPW_WEIGHTS: dict[str, dict[str, float]] = {
+    "atp": {
+        "carry_index_c": -0.0010,
+        "temp_max_c_10": 0.0054,
+        "humidity_c_20": 0.0006,
+        "rain_3d_log1p": 0.0009,
+        "wind_max_kmh_10": -0.0029,
+        "wet_ball_index": -0.0028,
+    },
+    "wta": {
+        "carry_index_c": -0.0026,
+        "temp_max_c_10": 0.0004,
+        "humidity_c_20": -0.0040,
+        "rain_3d_log1p": 0.0028,
+        "wind_max_kmh_10": -0.0052,
+        "wet_ball_index": -0.0016,
+    },
+}
+
+
+def predict_clay_weather_spw_delta(
+    temp_max_c: float | None = None,
+    wind_max_kmh: float | None = None,
+    carry_index: float | None = None,
+    *,
+    tour: str = "atp",
+    humidity_mean: float | None = None,
+    rain_3d_mm: float | None = None,
+    wet_ball_index: float | None = None,
+    max_abs_delta: float = 0.035,
+) -> float:
+    """Predict additive within-venue Clay `base_spw` shift from match-day `sportweather` observations.
+
+    Player-swap invariant (environment-only), NaN-safe (returns 0.0 when inputs are missing),
+    and bounded strictly to `[-max_abs_delta, +max_abs_delta]`.
+    """
+    t_key = "wta" if str(tour or "atp").strip().lower() == "wta" else "atp"
+    w = CLAY_WEATHER_SPW_WEIGHTS[t_key]
+
+    def _ok(val: float | None) -> bool:
+        if val is None:
+            return False
+        try:
+            return bool(np.isfinite(float(val)))
+        except Exception:
+            return False
+
+    if not any(_ok(v) for v in (temp_max_c, wind_max_kmh, carry_index, humidity_mean, rain_3d_mm, wet_ball_index)):
+        return 0.0
+
+    ci_c = (float(carry_index) - 1.0) if _ok(carry_index) else 0.0
+    tmp_c = ((float(temp_max_c) - 22.0) / 10.0) if _ok(temp_max_c) else 0.0
+    hum_c = ((float(humidity_mean) - 60.0) / 20.0) if _ok(humidity_mean) else 0.0
+    r3_c = float(np.log1p(max(0.0, float(rain_3d_mm)))) if _ok(rain_3d_mm) else 0.0
+    wnd_c = ((float(wind_max_kmh) - 15.0) / 10.0) if _ok(wind_max_kmh) else 0.0
+    wbi_c = float(wet_ball_index) if _ok(wet_ball_index) else 0.0
+
+    delta = (
+        w["carry_index_c"] * ci_c
+        + w["temp_max_c_10"] * tmp_c
+        + w["humidity_c_20"] * hum_c
+        + w["rain_3d_log1p"] * r3_c
+        + w["wind_max_kmh_10"] * wnd_c
+        + w["wet_ball_index"] * wbi_c
+    )
+    cap = abs(float(max_abs_delta))
+    return float(max(-cap, min(cap, delta)))
+
