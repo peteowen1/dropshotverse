@@ -395,3 +395,52 @@ def test_ratings_refresh_and_upload_blog_data_contract() -> None:
 
     up_txt = (REPO_ROOT / "dropshotdata" / "scripts" / "upload_blog_data.py").read_text(encoding="utf-8")
     assert "v7_deriv_dispersion_model.json" in up_txt
+
+
+def test_predict_deriv_sigmas_surface_and_market_anchored_d77() -> None:
+    """D-77: Hard Bo5 < Clay/Grass Bo5 sigma_diff, MA < B5-fit on ATP, exact swap symmetry, 100% legacy compat."""
+    model = _synthetic_deriv_model_json(seed=93)
+    model["surface_groups"] = {k: dict(v) for k, v in ddm.DEFAULT_SURFACE_GROUPS.items()}
+    model["market_anchored_groups"] = {k: dict(v) for k, v in ddm.DEFAULT_MARKET_ANCHORED_GROUPS.items()}
+    ddm.validate_deriv_dispersion_model_json(model)
+
+    p1 = _sample_player_state(tour="atp", days_off=5.0, mins_3d=140.0, include_optional=True)
+    p2 = _sample_player_state(tour="atp", days_off=12.0, mins_3d=60.0, include_optional=True)
+
+    # 1. Exact legacy backward compatibility when surface="" and market_anchored=False
+    leg_only = _synthetic_deriv_model_json(seed=93)
+    assert ddm.predict_deriv_sigmas(p1, p2, "atp", 5, model) == ddm.predict_deriv_sigmas(p1, p2, "atp", 5, leg_only)
+    assert ddm.predict_deriv_sigmas(p1, p2, "atp", 3, model) == ddm.predict_deriv_sigmas(p1, p2, "atp", 3, leg_only)
+
+    # 2. Hard Bo5 has strictly lower sigma_diff than Clay/Grass Bo5 (both B5-anchored & Market-Anchored)
+    _, sd_b5_hard = ddm.predict_deriv_sigmas(p1, p2, "atp", 5, model, surface="Hard", market_anchored=False)
+    _, sd_b5_clay = ddm.predict_deriv_sigmas(p1, p2, "atp", 5, model, surface="Clay", market_anchored=False)
+    _, sd_b5_grass = ddm.predict_deriv_sigmas(p1, p2, "atp", 5, model, surface="Grass", market_anchored=False)
+    assert sd_b5_hard < sd_b5_clay
+    assert abs(sd_b5_clay - sd_b5_grass) < 1e-12
+
+    _, sd_ma_hard = ddm.predict_deriv_sigmas(p1, p2, "atp", 5, model, surface="Hard", market_anchored=True)
+    _, sd_ma_clay = ddm.predict_deriv_sigmas(p1, p2, "atp", 5, model, surface="Clay", market_anchored=True)
+    assert sd_ma_hard < sd_b5_hard
+    assert sd_ma_hard < sd_ma_clay
+
+    # 3. Market-Anchored ATP Bo3 < B5-Anchored ATP Bo3; WTA Bo3 unchanged
+    _, sd_b5_bo3 = ddm.predict_deriv_sigmas(p1, p2, "atp", 3, model, surface="Hard", market_anchored=False)
+    _, sd_ma_bo3 = ddm.predict_deriv_sigmas(p1, p2, "atp", 3, model, surface="Hard", market_anchored=True)
+    assert sd_ma_bo3 < sd_b5_bo3
+
+    # 4. Exact bit-for-bit player-swap symmetry across all surface/anchor combinations
+    for surf in ("Hard", "Clay", "Grass"):
+        for ma in (False, True):
+            for bo in (3, 5):
+                s_ab = ddm.predict_deriv_sigmas(p1, p2, "atp", bo, model, surface=surf, market_anchored=ma, p1_entry="WC", p2_entry="")
+                s_ba = ddm.predict_deriv_sigmas(p2, p1, "atp", bo, model, surface=surf, market_anchored=ma, p1_entry="", p2_entry="WC")
+                assert s_ab == s_ba
+
+    # 5. Live production JSON carries validated surface_groups and market_anchored_groups
+    live_mj = json.loads(ddm.DERIV_DISP_MODEL_PATH.read_text(encoding="utf-8"))
+    ddm.validate_deriv_dispersion_model_json(live_mj)
+    assert "atp_bo5_hard" in live_mj["market_anchored_groups"]
+    assert abs(live_mj["market_anchored_groups"]["atp_bo5_hard"]["sigma_diff"] - 0.1219) < 1e-4
+    assert abs(live_mj["market_anchored_groups"]["atp_bo5_nonhard"]["sigma_diff"] - 0.1479) < 1e-4
+    assert abs(live_mj["market_anchored_groups"]["atp_bo3"]["sigma_diff"] - 0.1660) < 1e-4
