@@ -3,7 +3,10 @@
 > Living queue. Sessions update this when they finish work (rule in `C:\dev\CLAUDE.md`).
 > Decision log: [DECISIONS.md](DECISIONS.md) · Vault map: [HOME.md](HOME.md) ·
 > Rolled-off narrative: [backlog/](backlog/)
-> Last updated: **2027-01-01.**
+> Last updated: **2027-01-02.**
+>
+> **Session update (2027-01-02, D-73):**
+> - **Migrated `dropshotdata/scripts/sportweather_bridge.py` onto native Python `sportweather v0.2.0` (`import sportweather as sw`):** Removed duplicated 15-venue dict and hand-ported physics formulas (`test_sportweather_bridge.py` 3/3 PASS); now inherits all 31 tennis venues and shared R+Python Parquet cache.
 >
 > **Session update (2027-01-01, D-72):**
 > - **Shipped Native 2-Level Hierarchical Set Dispersion (`sigma_diff_set_override`) & Hold Clutch (`hold_shift_override`) in `derivative_markets_gh.py` (`tests/test_2level_set_dispersion.py`):** Exact 3-node inner set Gauss-Hermite integration (`0.00e+00` drift when `0.0`/`None`; `< 1e-12` P1<->P2 swap symmetry when `> 0`). Strictly Pareto-dominant to enable on **ATP Clay only** (`ATP_Clay_Bo3: [0.20, 0.140, 0.060]`, `ATP_Clay_Bo5: [0.140, 0.130, 0.080]`): lifts Locked Betfair **ATP Clay Game Handicap (`n=160`) `+39.85% -> +48.43%` (`-2%` spread `+44.58% -> +56.42%`, Roland Garros Bo5 `+37.46% -> +63.12%`)** and cuts **Roland Garros Bo5 Totals by `-119 bps`**, while keeping Hard/Grass/Indoor/WTA at `sigma_diff_set = 0.0` (preserving `LIVE_ELIGIBLE Totals` at `+16.79%`). Wired live alongside same-week `wk_shock` in `C:\dev\betting`.
