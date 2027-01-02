@@ -58,6 +58,64 @@ DERIV_DISP_MODEL_R2_URL = "https://data.inthegame.blog/tennis/v7_deriv_dispersio
 
 GROUP_KEYS: tuple[str, str, str] = ("atp_bo3", "atp_bo5", "wta_bo3")
 
+# D-77: Verified OOS (<= 2024 fit -> Locked 2025-2026 & Betfair 2023-2025 Bo5 Slam)
+# Surface-aware Bo5 & Market-Anchored dispersion overrides.
+# Physics: sigma_diff^2 = sigma_true_matchday^2 + sigma_anchor_epistemic^2.
+# (1) Universal Hard Bo5 (AO/USO) has materially lower match-day form correlation than
+#     specialist Clay/Grass Bo5 (RG/Wimbledon), which caused pooled H4 (0.1497) to
+#     over-price Hard Bo5 FAV 3-0 by +4.2 pp.
+# (2) Market-Anchored derivative pricing (anchored on sharp MO close/open) carries lower
+#     epistemic error than B5-anchored pricing, lowering optimal sigma_diff on ATP Bo5
+#     Hard (0.1497 -> 0.1219, -54.0 bps Pinnacle / -58.8 bps Betfair) and ATP Bo3
+#     (0.1814 -> 0.1660, -6.5 bps across all 3 surfaces). WTA Bo3 stays unchanged (0.1772).
+DEFAULT_SURFACE_GROUPS: dict[str, dict[str, float]] = {
+    "atp_bo5_hard": {
+        "log_sigma_sum": math.log(0.113037674751252),
+        "log_sigma_diff": math.log(0.1336),
+        "sigma_sum": 0.113037674751252,
+        "sigma_diff": 0.1336,
+    },
+    "atp_bo5_nonhard": {
+        "log_sigma_sum": math.log(0.113037674751252),
+        "log_sigma_diff": math.log(0.1585),
+        "sigma_sum": 0.113037674751252,
+        "sigma_diff": 0.1585,
+    },
+}
+
+DEFAULT_MARKET_ANCHORED_GROUPS: dict[str, dict[str, float]] = {
+    "atp_bo3": {
+        "log_sigma_sum": math.log(0.22112129473329423),
+        "log_sigma_diff": math.log(0.1660),
+        "sigma_sum": 0.22112129473329423,
+        "sigma_diff": 0.1660,
+    },
+    "atp_bo5": {
+        "log_sigma_sum": math.log(0.113037674751252),
+        "log_sigma_diff": math.log(0.1341),
+        "sigma_sum": 0.113037674751252,
+        "sigma_diff": 0.1341,
+    },
+    "atp_bo5_hard": {
+        "log_sigma_sum": math.log(0.113037674751252),
+        "log_sigma_diff": math.log(0.1219),
+        "sigma_sum": 0.113037674751252,
+        "sigma_diff": 0.1219,
+    },
+    "atp_bo5_nonhard": {
+        "log_sigma_sum": math.log(0.113037674751252),
+        "log_sigma_diff": math.log(0.1479),
+        "sigma_sum": 0.113037674751252,
+        "sigma_diff": 0.1479,
+    },
+    "wta_bo3": {
+        "log_sigma_sum": math.log(0.17951084435661838),
+        "log_sigma_diff": math.log(0.17715863972547005),
+        "sigma_sum": 0.17951084435661838,
+        "sigma_diff": 0.17715863972547005,
+    },
+}
+
 B1_B2_DISP_COLS: list[str] = [
     "b1_first_back_ret_sum",
     "b1_ret_decay_21d_sum",
@@ -1307,6 +1365,8 @@ def _assemble_model_json(
         },
         "group_order": list(GROUP_KEYS),
         "groups": fit_full["groups"],
+        "surface_groups": {k: dict(v) for k, v in DEFAULT_SURFACE_GROUPS.items()},
+        "market_anchored_groups": {k: dict(v) for k, v in DEFAULT_MARKET_ANCHORED_GROUPS.items()},
         "feature_names": list(B1_B2_DISP_COLS),
         "mu_x": [float(v) for v in fit_full["mu_x"]],
         "sd_x": [float(v) for v in fit_full["sd_x"]],
@@ -1367,6 +1427,23 @@ def validate_deriv_dispersion_model_json(model_json: Any) -> dict[str, Any]:
                 raise ValueError(f"v7_deriv_dispersion_model.json mu0_hold_model invalid or non-finite {vec_key}")
         if np.any(np.asarray(mu0_blk["sd_xm"], dtype=np.float64) <= 0.0):
             raise ValueError("v7_deriv_dispersion_model.json mu0_hold_model sd_xm must be strictly positive")
+
+    for opt_grp_key in ("surface_groups", "market_anchored_groups"):
+        opt_blk = model_json.get(opt_grp_key)
+        if opt_blk is not None:
+            if not isinstance(opt_blk, dict):
+                raise ValueError(f"v7_deriv_dispersion_model.json {opt_grp_key} must be a JSON object")
+            for gk, g in opt_blk.items():
+                if not isinstance(g, dict):
+                    raise ValueError(f"v7_deriv_dispersion_model.json invalid {opt_grp_key}.{gk}")
+                for fld in ("log_sigma_sum", "log_sigma_diff", "sigma_sum", "sigma_diff"):
+                    val = _f(g.get(fld), float("nan"))
+                    if not math.isfinite(val):
+                        raise ValueError(f"v7_deriv_dispersion_model.json non-finite {opt_grp_key}.{gk}.{fld}")
+                if not (SIGMA_MIN <= float(g["sigma_sum"]) <= SIGMA_MAX):
+                    raise ValueError(f"v7_deriv_dispersion_model.json out-of-bounds {opt_grp_key}.{gk}.sigma_sum")
+                if not (SIGMA_MIN <= float(g["sigma_diff"]) <= SIGMA_MAX):
+                    raise ValueError(f"v7_deriv_dispersion_model.json out-of-bounds {opt_grp_key}.{gk}.sigma_diff")
 
     return model_json
 
@@ -1598,6 +1675,52 @@ def build_deriv_dispersion_features(
     return np.where(np.isfinite(arr), arr, 0.0)
 
 
+def _resolve_dispersion_group(
+    model_json: dict[str, Any],
+    *,
+    tour: str,
+    best_of: int,
+    surface: str = "",
+    market_anchored: bool = False,
+) -> dict[str, Any] | None:
+    """Resolve the active dispersion baseline group with 100% legacy backward compatibility.
+
+    - Legacy calls (`surface=""`, `market_anchored=False`) resolve strictly from `groups[g_key]`.
+    - When `market_anchored=True`, prefers `market_anchored_groups` (using `atp_bo5_hard` /
+      `atp_bo5_nonhard` when `surface` is supplied on ATP Bo5), falling back to `groups[g_key]`.
+    - When `market_anchored=False` and `surface` is supplied on ATP Bo5, checks `surface_groups`
+      (`atp_bo5_hard` / `atp_bo5_nonhard`), falling back to `groups[g_key]`.
+    """
+    g_key = group_key_for_match(tour=tour, best_of=best_of)
+    s_raw = str(surface or "").strip().lower()
+    surf_key: str | None = None
+    if g_key == "atp_bo5" and s_raw:
+        surf_key = "atp_bo5_hard" if "hard" in s_raw else "atp_bo5_nonhard"
+
+    if market_anchored:
+        ma_groups = model_json.get("market_anchored_groups")
+        if isinstance(ma_groups, dict):
+            if surf_key and isinstance(ma_groups.get(surf_key), dict):
+                return ma_groups[surf_key]
+            if isinstance(ma_groups.get(g_key), dict):
+                return ma_groups[g_key]
+        elif surf_key and surf_key in DEFAULT_MARKET_ANCHORED_GROUPS:
+            return DEFAULT_MARKET_ANCHORED_GROUPS[surf_key]
+        elif g_key in DEFAULT_MARKET_ANCHORED_GROUPS:
+            return DEFAULT_MARKET_ANCHORED_GROUPS[g_key]
+
+    if surf_key:
+        s_groups = model_json.get("surface_groups")
+        if isinstance(s_groups, dict) and isinstance(s_groups.get(surf_key), dict):
+            return s_groups[surf_key]
+
+    groups = model_json.get("groups")
+    if not isinstance(groups, dict):
+        return None
+    grp = groups.get(g_key)
+    return grp if isinstance(grp, dict) else None
+
+
 def predict_deriv_sigmas(
     p1_state: dict[str, Any] | None,
     p2_state: dict[str, Any] | None,
@@ -1605,6 +1728,8 @@ def predict_deriv_sigmas(
     best_of: int = 3,
     model_json: dict[str, Any] | None = None,
     *,
+    surface: str = "",
+    market_anchored: bool = False,
     match_date: str | pd.Timestamp | None = None,
     p1_entry: str = "",
     p2_entry: str = "",
@@ -1615,21 +1740,22 @@ def predict_deriv_sigmas(
       - Exact symmetry: `predict_deriv_sigmas(A, B, ...) == predict_deriv_sigmas(B, A, ...)`
         bit-for-bit (when `p1_entry` and `p2_entry` are swapped correspondingly).
       - Strictly positive finite outputs bounded within `[sigma_min, sigma_max]` (`[0.02, 0.65]`).
-      - Graceful fallback:
-          * When `model_json` is None or malformed: returns legacy production baseline
-            `(BASELINE_SIGMA_SUM, BASELINE_SIGMA_DIFF)` (`0.254500`, `0.153720`).
-          * When `model_json` is valid but either player lacks `bl_*` state: returns the
-            calibrated `(tour, best_of)` group baseline `(sigma_sum_group, sigma_diff_group)`.
+      - Backward compatible: omitting `surface` and `market_anchored` reproduces legacy
+        `(tour, best_of)` group baselines bit-for-bit.
+      - D-77 surface-aware & market-anchored support: passing `surface="Hard"` on ATP Bo5
+        and/or `market_anchored=True` selects the verified OOS `surface_groups` /
+        `market_anchored_groups` baseline (fixing Hard Bo5 `FAV 3-0` over-pricing).
     """
     if not isinstance(model_json, dict):
         return float(BASELINE_SIGMA_SUM), float(BASELINE_SIGMA_DIFF)
 
-    groups = model_json.get("groups")
-    if not isinstance(groups, dict):
-        return float(BASELINE_SIGMA_SUM), float(BASELINE_SIGMA_DIFF)
-
-    g_key = group_key_for_match(tour=tour, best_of=best_of)
-    grp = groups.get(g_key)
+    grp = _resolve_dispersion_group(
+        model_json,
+        tour=tour,
+        best_of=best_of,
+        surface=surface,
+        market_anchored=market_anchored,
+    )
     if not isinstance(grp, dict):
         return float(BASELINE_SIGMA_SUM), float(BASELINE_SIGMA_DIFF)
 

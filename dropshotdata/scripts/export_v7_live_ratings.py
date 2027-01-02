@@ -16,6 +16,7 @@ Verified strictly OOS (2020-2026 Pinnacle Closing, n=23,584):
 """
 from __future__ import annotations
 
+import bisect
 import gc
 import json
 import math
@@ -157,6 +158,71 @@ RF_PLAYER_STATE_COLS: tuple[str, ...] = (
     "rf_deluck_tb_bp",
     "rf_wt_gm_res",
     "rf_wt_days",
+)
+
+# D-76 ATP-Challenger-only v5 Ridge model (calibrated strictly on Tune < 2025-07-01 in
+# `exp_d76_challengers_v5_oos.py`; Locked Holdout >= 2025-07-01 pure Challengers:
+# ALL n=13,214 -141.52 bps t=-9.82; BF Close n=3,688 -138.5 bps p=5.97e-7;
+# BF Balanced Open n=3,131 -159.0 bps, within +50.2 bps of BF Open, 2%qK +11.02% / 6%qK +12.47%;
+# 4/4 consecutive years 2023-2026 green even under paranoid 14-day rank lag).
+CHALL_V5_BETAS: dict[str, float] = {
+    "kal_lgt": 0.051185,
+    "kal_surf_only": 0.003334,
+    "ka_lgt": 0.079149,
+    "ka_surf_only": 0.023892,
+    "ks_lgt": 0.137095,
+    "mom_kal_diff": -0.036538,
+    "gm_lgt_cal": 0.121146,
+    "wt_gm_diff": 0.041352,
+    "sr_lgt_gh": 0.077733,
+    "srgm_diff": -0.003432,
+    "deluck_diff": -0.257176,
+    "fat_shift": 0.846608,
+    "lpts_diff": 0.051964,
+    "has_rank_diff": 0.170793,
+    "rk_mom90_diff": -0.075549,
+    "rk_best_diff": 0.061291,
+    "rk_off_peak_diff": 0.056464,
+    "age_diff": -0.029220,
+    "young_lt21_diff": 0.059044,
+    "old_gt31_diff": -0.002239,
+    "n_prior_log_diff": -0.105519,
+    "n_surf_log_diff": 0.141324,
+    "ld_diff": -0.047947,
+    "l60_diff": -0.111466,
+    "m7_diff": -0.004847,
+    "m14_diff": 0.023585,
+    "ret30_diff": 0.123263,
+    "prev_ret_diff": -0.122258,
+    "p3s_diff": -0.062819,
+    "att_ka_lgt": 0.113871,
+    "att_kal_lgt": 0.081185,
+    "hivar_lpts_diff": 0.028488,
+    "hivar_young_lt21_diff": 0.014245,
+    "hivar_rk_mom90_diff": 0.212543,
+    "att_sr_lgt_gh": 0.099619,
+    "att_gm_lgt_cal": 0.140477,
+    "quali_x_ka_lgt": 0.047424,
+    "grass_x_ka_lgt": -0.111314,
+}
+CHALL_V5_PLAYER_STATE_COLS: tuple[str, ...] = (
+    "ch5_has_state",
+    "ch5_ka_mu",
+    "ch5_ka_var",
+    "ch5_ka_hard",
+    "ch5_ka_clay",
+    "ch5_ka_grass",
+    "ch5_ks_mu",
+    "ch5_lpts",
+    "ch5_rk_mom90",
+    "ch5_rk_best",
+    "ch5_dob_days",
+    "ch5_n_prior",
+    "ch5_n_hard",
+    "ch5_n_clay",
+    "ch5_n_grass",
+    "ch5_m14",
+    "ch5_prev_ret",
 )
 FATIGUE_ROUND_ORDER: dict[str, int] = {
     "Q1": 1, "Q2": 2, "Q3": 3, "Q4": 4, "Q5": 5,
@@ -901,6 +967,210 @@ def compute_atp_challenger_rf_logit_shift(
     return float(max(-CHALL_RF_MAX_SHIFT, min(CHALL_RF_MAX_SHIFT, shift)))
 
 
+def compute_atp_challenger_v5_logit(
+    r1: dict,
+    r2: dict,
+    tour: str = "atp",
+    surface: str = "Hard",
+    tourney_level: str = "C",
+    round_label: str = "R32",
+    best_of: int = 3,
+    match_date: str | pd.Timestamp | None = None,
+) -> float | None:
+    """Compute D-76 ATP-Challenger-only v5 Ridge logit (exact < 1e-12 P1 <-> P2 antisymmetry).
+
+    Active ONLY when `tour == 'atp'`, `tourney_level in CHALLENGER_TOURNEY_LEVELS`, and both
+    player dicts carry `ch5_has_state >= 0.5`. Returns `None` otherwise so callers fall back
+    cleanly to D-75 (`RF_WT_GM_SRGM_DeL`).
+    """
+    if str(tour or "").strip().lower() != "atp":
+        return None
+    if str(tourney_level or "").strip().upper() not in CHALLENGER_TOURNEY_LEVELS:
+        return None
+    if _f(r1.get("ch5_has_state"), 0.0) < 0.5 or _f(r2.get("ch5_has_state"), 0.0) < 0.5:
+        return None
+
+    s_key = str(surface or "Hard").strip().lower()
+    if s_key not in ("hard", "clay", "grass"):
+        s_key = "hard"
+    t0_ep = pd.Timestamp("1970-01-01")
+    m_ts = pd.to_datetime(match_date, errors="coerce") if match_date is not None else pd.NaT
+    if pd.notna(m_ts) and getattr(m_ts, "tzinfo", None) is not None:
+        m_ts = m_ts.tz_localize(None)
+    m_days = float((m_ts - t0_ep).days) if pd.notna(m_ts) else float("nan")
+
+    def _p_state(r: dict) -> dict[str, float]:
+        asof = pd.to_datetime(r.get("ratings_as_of"), errors="coerce")
+        if pd.notna(asof) and getattr(asof, "tzinfo", None) is not None:
+            asof = asof.tz_localize(None)
+        if pd.notna(m_ts) and pd.notna(asof):
+            dt = max(0.0, float((m_ts - asof).days))
+            ref_days = m_days
+        elif pd.notna(asof):
+            dt = 0.0
+            ref_days = float((asof - t0_ep).days)
+        else:
+            dt = 0.0
+            ref_days = float((pd.Timestamp.now() - t0_ep).days)
+
+        dob_d = _f(r.get("ch5_dob_days"), float("nan"))
+        if math.isfinite(dob_d) and dob_d > -10000.0:
+            age_v = max(13.0, min(55.0, (ref_days - dob_d) / 365.25))
+        else:
+            age_v = max(13.0, min(55.0, _f(r.get("age"), 24.5)))
+
+        mult_age = 2.3 if age_v < 20.5 else (1.4 if age_v < 23.0 else 1.0)
+        k_mu = _f(r.get("kal_mu"), -0.25)
+        k_smu = _f(r.get(f"kal_surf_{s_key}"), k_mu)
+        ka_mu = _f(r.get("ch5_ka_mu"), k_mu)
+        ka_smu = _f(r.get(f"ch5_ka_{s_key}"), ka_mu)
+        ka_var = min(1.25, max(0.03, _f(r.get("ch5_ka_var"), 0.25)) + 0.00055 * mult_age * dt) + 0.008 * mult_age
+        ks_mu = _f(r.get("ch5_ks_mu"), ka_mu)
+
+        dec_long = math.exp(-max(0.0, dt - 120.0) / (2.5 * 365.25))
+        gm_m = _f(r.get("rf_gm_mu"), -0.02) * dec_long
+        gm_v = min(0.030, max(0.0008, _f(r.get("rf_gm_var"), 0.015)) + 0.000018 * dt) + 0.0003
+        sr_a = _f(r.get("rf_sr_a"), -0.02) * dec_long
+        sr_av = min(0.16, max(0.003, _f(r.get("rf_sr_av"), 0.09)) + 0.00005 * dt)
+        sr_b = _f(r.get("rf_sr_b"), 0.02) * dec_long
+        sr_bv = min(0.16, max(0.003, _f(r.get("rf_sr_bv"), 0.09)) + 0.00005 * dt)
+        deluck = _f(r.get("rf_deluck_tb_bp"), 0.0) * math.exp(-dt / CHALL_RF_DELUCK_DECAY_DAYS)
+        wt_gm = _f(r.get("rf_wt_gm_res"), 0.0)
+        wt_d = _f(r.get("rf_wt_days"), 0.0)
+        if wt_gm != 0.0 and wt_d > 0.0:
+            if math.isfinite(m_days):
+                gap_wt = m_days - wt_d
+                if gap_wt < -1.0 or gap_wt > CHALL_RF_WT_WINDOW_DAYS:
+                    wt_gm = 0.0
+            elif dt > CHALL_RF_WT_WINDOW_DAYS:
+                wt_gm = 0.0
+        else:
+            wt_gm = 0.0
+
+        lpts = max(0.0, _f(r.get("ch5_lpts"), 0.0))
+        if lpts <= 0.0:
+            rp_fb = _f(r.get("rank_points"), 0.0)
+            if rp_fb > 0.0:
+                lpts = math.log1p(rp_fb)
+        rk_mom90 = _f(r.get("ch5_rk_mom90"), 0.0)
+        rk_best = max(lpts, _f(r.get("ch5_rk_best"), lpts))
+
+        n_pr = max(0.0, _f(r.get("ch5_n_prior"), _f(r.get("n_prior"), 0.0)))
+        n_sf = max(0.0, _f(r.get(f"ch5_n_{s_key}"), 0.0))
+
+        dsl = min(365.0, max(0.0, _f(r.get("days_since_last"), 14.0) + dt))
+        ld = math.log1p(dsl)
+        l60 = 1.0 if dsl >= 60.0 else 0.0
+        m7 = max(0.0, _f(r.get("matches_7d"), 0.0)) * max(0.0, 1.0 - dt / 7.0)
+        m14 = max(0.0, _f(r.get("ch5_m14"), m7)) * max(0.0, 1.0 - dt / 14.0)
+        prev_ret_raw = 1.0 if _f(r.get("ch5_prev_ret"), _f(r.get("prev_retired"), 0.0)) >= 0.5 else 0.0
+        ret30 = math.exp(-dsl / 30.0) if (prev_ret_raw >= 0.5 and dsl <= 120.0) else 0.0
+        p3s = 1.0 if (_f(r.get("prev_match_3set"), 0.0) >= 0.5 and dsl <= 3.0) else 0.0
+
+        return {
+            "k_mu": k_mu, "k_smu": k_smu,
+            "ka_mu": ka_mu, "ka_smu": ka_smu, "ka_var": ka_var, "ks_mu": ks_mu,
+            "gm_m": gm_m, "gm_v": gm_v, "sr_a": sr_a, "sr_av": sr_av, "sr_b": sr_b, "sr_bv": sr_bv,
+            "deluck": deluck, "wt_gm": wt_gm,
+            "lpts": lpts, "has_rank": 1.0 if lpts > 0.5 else 0.0, "rk_mom90": rk_mom90,
+            "rk_best": rk_best, "rk_off_peak": rk_best - lpts,
+            "age": age_v, "young_lt21": max(0.0, 21.0 - age_v), "old_gt31": max(0.0, age_v - 31.0),
+            "n_prior_log": math.log1p(n_pr), "n_surf_log": math.log1p(n_sf),
+            "ld": ld, "l60": l60, "m7": m7, "m14": m14, "ret30": ret30, "prev_ret": prev_ret_raw, "p3s": p3s,
+        }
+
+    s1 = _p_state(r1)
+    s2 = _p_state(r2)
+
+    kal_lgt = 0.78 * (s1["k_mu"] - s2["k_mu"]) + 0.22 * (s1["k_smu"] - s2["k_smu"])
+    kal_surf_only = s1["k_smu"] - s2["k_smu"]
+    ka_lgt = 0.78 * (s1["ka_mu"] - s2["ka_mu"]) + 0.22 * (s1["ka_smu"] - s2["ka_smu"])
+    ka_surf_only = s1["ka_smu"] - s2["ka_smu"]
+    ks_lgt = s1["ks_mu"] - s2["ks_mu"]
+    mom_kal_diff = ka_lgt - ks_lgt
+
+    gm_lgt_cal = CHALL_RF_GM_SCALE * (s1["gm_m"] - s2["gm_m"]) / math.sqrt(max(1e-4, s1["gm_v"] + s2["gm_v"] + 0.025))
+    wt_gm_diff = s1["wt_gm"] - s2["wt_gm"]
+    b0 = _logit(BASE_SPW_BY_TOUR_SURFACE.get(("atp", s_key), 0.642))
+    d1m = b0 + s1["sr_a"] + s2["sr_b"]
+    d2m = b0 + s2["sr_a"] + s1["sr_b"]
+    d1v = s1["sr_av"] + s2["sr_bv"]
+    d2v = s2["sr_av"] + s1["sr_bv"]
+    bo_2 = np.array([int(best_of), int(best_of)], dtype=np.int64)
+    pv = gh.p_match_gh_vec(
+        np.array([d1m, d2m]), np.array([d1v, d2v]),
+        np.array([d2m, d1m]), np.array([d2v, d1v]),
+        bo_2, sigma_form=0.14, rho_form=0.85, n_quad=5,
+    )
+    sr_lgt_gh = 0.5 * (_logit(float(pv[0])) - _logit(float(pv[1])))
+    srgm_diff = sr_lgt_gh - gm_lgt_cal
+    deluck_diff = s1["deluck"] - s2["deluck"]
+
+    ld_diff = s1["ld"] - s2["ld"]
+    m7_diff = s1["m7"] - s2["m7"]
+    ret30_diff = s1["ret30"] - s2["ret30"]
+    p3s_diff = s1["p3s"] - s2["p3s"]
+    fat_shift = (
+        CHALL_FATIGUE_BETAS["log_days"] * ld_diff
+        + CHALL_FATIGUE_BETAS["matches_7d"] * m7_diff
+        + CHALL_FATIGUE_BETAS["ret_decay_30d"] * ret30_diff
+        + CHALL_FATIGUE_BETAS["prev_3set_recent"] * p3s_diff
+    )
+
+    lpts_diff = s1["lpts"] - s2["lpts"]
+    rk_mom90_diff = s1["rk_mom90"] - s2["rk_mom90"]
+    young_lt21_diff = s1["young_lt21"] - s2["young_lt21"]
+
+    ka_var_sum = s1["ka_var"] + s2["ka_var"]
+    att_fac = 1.0 / math.sqrt(1.0 + 0.8 * ka_var_sum)
+    hi_var = max(0.0, min(2.0, ka_var_sum - 0.35))
+    is_quali = 1.0 if str(round_label or "").strip().upper() in ("Q1", "Q2", "Q3", "Q4") else 0.0
+    is_grass = 1.0 if s_key == "grass" else 0.0
+
+    feats = {
+        "kal_lgt": kal_lgt,
+        "kal_surf_only": kal_surf_only,
+        "ka_lgt": ka_lgt,
+        "ka_surf_only": ka_surf_only,
+        "ks_lgt": ks_lgt,
+        "mom_kal_diff": mom_kal_diff,
+        "gm_lgt_cal": gm_lgt_cal,
+        "wt_gm_diff": wt_gm_diff,
+        "sr_lgt_gh": sr_lgt_gh,
+        "srgm_diff": srgm_diff,
+        "deluck_diff": deluck_diff,
+        "fat_shift": fat_shift,
+        "lpts_diff": lpts_diff,
+        "has_rank_diff": s1["has_rank"] - s2["has_rank"],
+        "rk_mom90_diff": rk_mom90_diff,
+        "rk_best_diff": s1["rk_best"] - s2["rk_best"],
+        "rk_off_peak_diff": s1["rk_off_peak"] - s2["rk_off_peak"],
+        "age_diff": s1["age"] - s2["age"],
+        "young_lt21_diff": young_lt21_diff,
+        "old_gt31_diff": s1["old_gt31"] - s2["old_gt31"],
+        "n_prior_log_diff": s1["n_prior_log"] - s2["n_prior_log"],
+        "n_surf_log_diff": s1["n_surf_log"] - s2["n_surf_log"],
+        "ld_diff": ld_diff,
+        "l60_diff": s1["l60"] - s2["l60"],
+        "m7_diff": m7_diff,
+        "m14_diff": s1["m14"] - s2["m14"],
+        "ret30_diff": ret30_diff,
+        "prev_ret_diff": s1["prev_ret"] - s2["prev_ret"],
+        "p3s_diff": p3s_diff,
+        "att_ka_lgt": ka_lgt * att_fac,
+        "att_kal_lgt": kal_lgt * att_fac,
+        "hivar_lpts_diff": lpts_diff * hi_var,
+        "hivar_young_lt21_diff": young_lt21_diff * hi_var,
+        "hivar_rk_mom90_diff": rk_mom90_diff * hi_var,
+        "att_sr_lgt_gh": sr_lgt_gh * att_fac,
+        "att_gm_lgt_cal": gm_lgt_cal * att_fac,
+        "quali_x_ka_lgt": ka_lgt * is_quali,
+        "grass_x_ka_lgt": ka_lgt * is_grass,
+    }
+    eta = sum(CHALL_V5_BETAS[k] * feats[k] for k in CHALL_V5_BETAS)
+    return float(max(-12.0, min(12.0, eta)))
+
+
 def price_v7_matchup(
     r1: dict,
     r2: dict,
@@ -1036,6 +1306,22 @@ def price_v7_matchup(
     if chall_rf_shift != 0.0:
         p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid(_logit(p_win_1) + chall_rf_shift)))
 
+    chall_v5_applied = False
+    chall_v5_lgt = compute_atp_challenger_v5_logit(
+        r1,
+        r2,
+        tour=t_key,
+        surface=s_key,
+        tourney_level=tourney_level,
+        round_label=round_label,
+        best_of=int(best_of),
+        match_date=match_date,
+    )
+    if chall_v5_lgt is not None:
+        p_win_1 = max(1e-4, min(1.0 - 1e-4, _sigmoid(chall_v5_lgt)))
+        engine = "chall_v5_ridge"
+        chall_v5_applied = True
+
     base_spw = compute_matchup_base_spw(
         r1, r2, tour=t_key, surface=s_key, tourney_cpi_spw=tourney_cpi_spw, is_indoor=eff_indoor
     )
@@ -1062,6 +1348,7 @@ def price_v7_matchup(
         "kalman_blend_weight": float(kal_blend_weight),
         "challenger_fatigue_logit_shift": float(chall_fatigue_shift),
         "challenger_rf_logit_shift": float(chall_rf_shift),
+        "challenger_v5_applied": bool(chall_v5_applied),
         "exp_total_games": float(sb["exp_total_games"].iloc[0]),
         "p_tiebreak_match": float(sb["p_tiebreak_match"].iloc[0]),
         "p_p1_wins_set": float(sb["p_p1_wins_set"].iloc[0]),
@@ -1884,7 +2171,98 @@ def _default_rf_state() -> dict[str, float]:
         "rf_deluck_tb_bp": 0.0,
         "rf_wt_gm_res": 0.0,
         "rf_wt_days": 0.0,
+        "ch5_has_state": 0.0,
+        "ch5_ka_mu": 0.0,
+        "ch5_ka_var": 0.65,
+        "ch5_ka_hard": 0.0,
+        "ch5_ka_clay": 0.0,
+        "ch5_ka_grass": 0.0,
+        "ch5_ks_mu": 0.0,
+        "ch5_lpts": 0.0,
+        "ch5_rk_mom90": 0.0,
+        "ch5_rk_best": 0.0,
+        "ch5_dob_days": -99999.0,
+        "ch5_n_prior": 0.0,
+        "ch5_n_hard": 0.0,
+        "ch5_n_clay": 0.0,
+        "ch5_n_grass": 0.0,
+        "ch5_m14": 0.0,
+        "ch5_prev_ret": 0.0,
     }
+
+
+def _load_atp_dob_and_rankings_for_v5(
+    dd_root: Path = DD,
+) -> tuple[dict[str, int], dict[str, tuple[list[int], list[float], list[float]]]]:
+    """Load ATP DOB epoch days (`atp_players.csv`) and causal ATP rankings index (`atp_rankings_*.csv`)."""
+    raw_atp = dd_root / "raw" / "github" / "atp"
+    dob_map: dict[str, int] = {}
+    p_fp = raw_atp / "atp_players.csv"
+    if p_fp.exists():
+        try:
+            pdf = pd.read_csv(p_fp, usecols=["player_id", "dob"], low_memory=False)
+            dt = pd.to_datetime(
+                pdf["dob"].astype(str).str.replace(r"\.0$", "", regex=True).str[:8],
+                format="%Y%m%d",
+                errors="coerce",
+            )
+            days = (dt - pd.Timestamp("1970-01-01")).dt.days
+            pids = pdf["player_id"].astype(str).str.replace(r"\.0$", "", regex=True)
+            for pid, dv in zip(pids, days):
+                if pd.notna(dv):
+                    dob_map[f"atp:{pid}"] = int(dv)
+            del pdf, dt, days, pids
+        except Exception:
+            pass
+
+    rk_idx: dict[str, tuple[list[int], list[float], list[float]]] = {}
+    parts = []
+    for fn in ("atp_rankings_10s.csv", "atp_rankings_20s.csv", "atp_rankings_current.csv"):
+        fp = raw_atp / fn
+        if fp.exists():
+            try:
+                parts.append(pd.read_csv(fp, usecols=["ranking_date", "player", "points"], low_memory=False))
+            except Exception:
+                continue
+    if parts:
+        rk = pd.concat(parts, ignore_index=True)
+        dt = pd.to_datetime(rk["ranking_date"].astype(str).str[:8], format="%Y%m%d", errors="coerce")
+        rk["day"] = (dt - pd.Timestamp("1970-01-01")).dt.days
+        rk["uid"] = "atp:" + rk["player"].astype(str).str.replace(r"\.0$", "", regex=True)
+        rk["lpts"] = np.log1p(pd.to_numeric(rk["points"], errors="coerce").fillna(0.0).clip(lower=0.0))
+        rk = rk[rk["day"].notna() & (rk["day"] >= 16436)].sort_values(["uid", "day"])
+        rk = rk.drop_duplicates(subset=["uid", "day"], keep="last")
+        for uid, g in rk.groupby("uid", sort=False):
+            ds = g["day"].astype(int).tolist()
+            lps = g["lpts"].astype(float).tolist()
+            rmax = []
+            mx = 0.0
+            for v in lps:
+                if v > mx:
+                    mx = v
+                rmax.append(mx)
+            rk_idx[uid] = (ds, lps, rmax)
+        del rk, parts
+        gc.collect()
+    return dob_map, rk_idx
+
+
+def _lookup_causal_rk(
+    rk_idx: dict[str, tuple[list[int], list[float], list[float]]],
+    uid: str,
+    day: int,
+) -> tuple[float, float, float]:
+    rec = rk_idx.get(uid)
+    if rec is None:
+        return 0.0, 0.0, 0.0
+    days, lpts, rmax = rec
+    pos = bisect.bisect_right(days, day) - 1
+    if pos < 0:
+        return 0.0, 0.0, 0.0
+    lp_now = lpts[pos]
+    pos90 = bisect.bisect_right(days, day - 90) - 1
+    lp_90 = lpts[pos90] if pos90 >= 0 else 0.0
+    return lp_now, lp_now - lp_90, rmax[pos]
 
 
 def _compute_atp_round_flushed_states(
@@ -1930,6 +2308,21 @@ def _compute_atp_round_flushed_states(
     deluck_d: dict[str, int] = {}
     wt_st: dict[str, list[Any]] = {}  # uid -> [tkey, d_start, ng, sum_res]
 
+    # D-76 Challengers v5 states tracked in the exact same single round-flushed pass
+    dob_map, rk_idx = _load_atp_dob_and_rankings_for_v5(dd_root=dd_root)
+    prior_ka_by_p = (0.40, -0.25, -0.95)
+    ka_mu: dict[str, float] = {}
+    ka_p: dict[str, float] = {}
+    ka_d: dict[str, int] = {}
+    ka_smu: dict[tuple[str, str], float] = {}
+    ks_mu: dict[str, float] = {}
+    ks_p: dict[str, float] = {}
+    ks_d: dict[str, int] = {}
+    ch5_n_all: dict[str, int] = {}
+    ch5_n_surf: dict[tuple[str, str], int] = {}
+    ch5_prev_ret: dict[str, float] = {}
+    ch5_m_days: dict[str, list[int]] = {}
+
     days_arr = sub["days"].to_numpy(dtype=np.int32)
     tkeys = sub["tkey_norm"].to_numpy()
     rords = sub["round_ord"].to_numpy(dtype=np.int32)
@@ -1972,6 +2365,34 @@ def _compute_atp_round_flushed_states(
         ps_v = prior_sr[pi]
         return ps_v, 0.09, -ps_v, 0.09
 
+    def _age_at(u: str, d: int) -> float:
+        dob = dob_map.get(u)
+        if dob is not None:
+            a = (d - dob) / 365.25
+            if 13.0 <= a <= 55.0:
+                return a
+        return 24.5
+
+    def _p_ka(u: str, d: int, pi: int, sf: str) -> tuple[float, float, float]:
+        age_v = _age_at(u, d)
+        mult = 2.3 if age_v < 20.5 else (1.4 if age_v < 23.0 else 1.0)
+        if u in ka_mu:
+            m = ka_mu[u]
+            pv = min(1.25, ka_p[u] + 0.00055 * mult * max(0, d - ka_d[u])) + 0.008 * mult
+        else:
+            lp_u, _, _ = _lookup_causal_rk(rk_idx, u, d)
+            if lp_u > 0.5:
+                m = -0.95 + 0.26 * lp_u
+            else:
+                m = prior_ka_by_p[pi] + (0.25 if age_v < 20.5 and pi == 1 else 0.0)
+            pv = 0.65
+        return m, pv, ka_smu.get((u, sf), m)
+
+    def _p_ks(u: str, d: int, pi: int) -> tuple[float, float]:
+        if u in ks_mu:
+            return ks_mu[u], min(1.25, ks_p[u] + 0.00014 * max(0, d - ks_d[u])) + 0.0025
+        return prior_ka_by_p[pi], 0.55
+
     pending: list[int] = []
 
     def _flush() -> None:
@@ -1989,6 +2410,52 @@ def _compute_atp_round_flushed_states(
             _, wg, lg, ntb_tot, _, iret, iwo = blm.parse_score_full(scores[idx], int(bos[idx]))
             if iwo:
                 continue
+
+            # D-76 Age-Adaptive + Rank-Prior Kalman & Slow Ceiling Kalman updates
+            maw, paw, msaw = _p_ka(w, d, pi, sf)
+            mal, pal, msal = _p_ka(l, d, pi, sf)
+            da = 0.78 * (maw - mal) + 0.22 * (msaw - msal)
+            pa_pred = _sigmoid(da)
+            ra = 1.0 / max(pa_pred * (1.0 - pa_pred), 0.04)
+            sa_tot = paw + pal + ra
+            kaw, kal_g = paw / sa_tot, pal / sa_tot
+            ea = 1.0 - pa_pred
+            ka_mu[w] = maw + kaw * ea * ra
+            ka_mu[l] = mal - kal_g * ea * ra
+            ka_p[w] = max(0.03, (1.0 - kaw) * paw)
+            ka_p[l] = max(0.03, (1.0 - kal_g) * pal)
+            ka_d[w] = d
+            ka_d[l] = d
+            ka_smu[(w, sf)] = msaw + 0.60 * kaw * ea * ra
+            ka_smu[(l, sf)] = msal - 0.60 * kal_g * ea * ra
+
+            msw0, psw0 = _p_ks(w, d, pi)
+            msl0, psl0 = _p_ks(l, d, pi)
+            ps_pred = _sigmoid(msw0 - msl0)
+            rs = 1.0 / max(ps_pred * (1.0 - ps_pred), 0.04)
+            ss_t = psw0 + psl0 + rs
+            kws, kls = psw0 / ss_t, psl0 / ss_t
+            ks_mu[w] = msw0 + kws * (1.0 - ps_pred) * rs
+            ks_mu[l] = msl0 - kls * (1.0 - ps_pred) * rs
+            ks_p[w] = max(0.02, (1.0 - kws) * psw0)
+            ks_p[l] = max(0.02, (1.0 - kls) * psl0)
+            ks_d[w] = d
+            ks_d[l] = d
+
+            ch5_n_all[w] = ch5_n_all.get(w, 0) + 1
+            ch5_n_all[l] = ch5_n_all.get(l, 0) + 1
+            ch5_n_surf[(w, sf)] = ch5_n_surf.get((w, sf), 0) + 1
+            ch5_n_surf[(l, sf)] = ch5_n_surf.get((l, sf), 0) + 1
+            ch5_prev_ret[w] = 0.0
+            ch5_prev_ret[l] = 1.0 if iret else 0.0
+            hw = ch5_m_days.setdefault(w, [])
+            hw.append(d)
+            if len(hw) > 25:
+                del hw[:-25]
+            hl = ch5_m_days.setdefault(l, [])
+            hl.append(d)
+            if len(hl) > 25:
+                del hl[:-25]
             tot_g = wg + lg
             if tot_g >= 4:
                 g_sh = wg / float(tot_g)
@@ -2087,7 +2554,7 @@ def _compute_atp_round_flushed_states(
     _flush()
 
     asof_i = int(as_of_days)
-    all_uids = set(gm_mu) | set(sr_a) | set(deluck) | set(wt_st)
+    all_uids = set(gm_mu) | set(sr_a) | set(deluck) | set(wt_st) | set(ka_mu)
     out: dict[str, dict[str, float]] = {}
     for u in all_uids:
         gm_m, gm_v = _pg(u, asof_i, 1)
@@ -2102,6 +2569,21 @@ def _compute_atp_round_flushed_states(
         else:
             wt_res = 0.0
             wt_day = 0.0
+
+        has_ch5 = 1.0 if u in ka_mu else 0.0
+        ka_m_asof, ka_v_asof, ka_h_asof = _p_ka(u, asof_i, 1, "hard")
+        ka_c_asof = ka_smu.get((u, "clay"), ka_m_asof)
+        ka_g_asof = ka_smu.get((u, "grass"), ka_m_asof)
+        ks_m_asof = ks_mu.get(u, ka_m_asof)
+        lp_u, mom90_u, best_u = _lookup_causal_rk(rk_idx, u, asof_i)
+        dob_u = float(dob_map[u]) if u in dob_map else -99999.0
+        m14_cnt = 0
+        for dd in reversed(ch5_m_days.get(u, ())):
+            if asof_i - dd <= 14:
+                m14_cnt += 1
+            else:
+                break
+
         out[u] = {
             "rf_gm_mu": round(float(gm_m), 5),
             "rf_gm_var": round(float(gm_v), 5),
@@ -2112,9 +2594,26 @@ def _compute_atp_round_flushed_states(
             "rf_deluck_tb_bp": round(float(dl_asof), 5),
             "rf_wt_gm_res": round(float(wt_res), 5),
             "rf_wt_days": float(wt_day),
+            "ch5_has_state": has_ch5,
+            "ch5_ka_mu": round(float(ka_m_asof), 5),
+            "ch5_ka_var": round(float(ka_v_asof), 5),
+            "ch5_ka_hard": round(float(ka_h_asof), 5),
+            "ch5_ka_clay": round(float(ka_c_asof), 5),
+            "ch5_ka_grass": round(float(ka_g_asof), 5),
+            "ch5_ks_mu": round(float(ks_m_asof), 5),
+            "ch5_lpts": round(float(lp_u), 5),
+            "ch5_rk_mom90": round(float(mom90_u), 5),
+            "ch5_rk_best": round(float(best_u), 5),
+            "ch5_dob_days": dob_u,
+            "ch5_n_prior": float(ch5_n_all.get(u, 0)),
+            "ch5_n_hard": float(ch5_n_surf.get((u, "hard"), 0)),
+            "ch5_n_clay": float(ch5_n_surf.get((u, "clay"), 0)),
+            "ch5_n_grass": float(ch5_n_surf.get((u, "grass"), 0)),
+            "ch5_m14": float(m14_cnt),
+            "ch5_prev_ret": float(ch5_prev_ret.get(u, 0.0)),
         }
 
-    del df, sub
+    del df, sub, dob_map, rk_idx, ch5_m_days
     gc.collect()
     return out
 
@@ -2362,6 +2861,8 @@ def build_v7_ratings_table(
                 rfs = _default_rf_state()
             for rf_col in RF_PLAYER_STATE_COLS:
                 rec_out[rf_col] = float(rfs[rf_col])
+            for ch5_col in CHALL_V5_PLAYER_STATE_COLS:
+                rec_out[ch5_col] = float(rfs[ch5_col])
             rows.append(rec_out)
         del sub, prep, prep_pts, snap, sr_snap, kal_states, rec
         gc.collect()
@@ -2725,6 +3226,10 @@ def ensure_deriv_dispersion_model_json(
         )
 
     out_obj = json.loads(json.dumps(model_json))
+    if "surface_groups" not in out_obj:
+        out_obj["surface_groups"] = {k: dict(v) for k, v in ddm.DEFAULT_SURFACE_GROUPS.items()}
+    if "market_anchored_groups" not in out_obj:
+        out_obj["market_anchored_groups"] = {k: dict(v) for k, v in ddm.DEFAULT_MARKET_ANCHORED_GROUPS.items()}
     out_obj["updated_at"] = datetime.now(timezone.utc).isoformat()
     try:
         ddm.validate_deriv_dispersion_model_json(out_obj)

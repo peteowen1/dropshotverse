@@ -715,3 +715,63 @@ def test_d71_atp_challenger_rf_shift_antisymmetry_gating_and_expiry() -> None:
         res = ev7.price_v7_matchup(p_hot, p_lucky, tour=tr, surface="Hard", best_of=3, tourney_level=lvl, match_date="2027-01-14")
         assert res["challenger_rf_logit_shift"] == 0.0
     assert ev7.compute_atp_challenger_rf_logit_shift(base_p, base_p, tour="atp", surface="Hard", tourney_level="C", match_date="2027-01-14") == 0.0
+
+
+def test_atp_challenger_v5_antisymmetry_and_gating() -> None:
+    """D-76: ATP Challengers v5 Ridge exact < 1e-12 antisymmetry, rising-teen lift, and strict Challenger-only gating."""
+    base = {
+        "ratings_as_of": "2027-01-02",
+        "kal_mu": 0.15, "kal_var": 0.18, "kal_surf_hard": 0.18, "kal_surf_clay": 0.10, "kal_surf_grass": 0.12,
+        "rf_gm_mu": 0.02, "rf_gm_var": 0.005, "rf_sr_a": 0.02, "rf_sr_av": 0.02, "rf_sr_b": -0.02, "rf_sr_bv": 0.02,
+        "rf_deluck_tb_bp": 0.0, "rf_wt_gm_res": 0.04, "rf_wt_days": 20820.0,
+        "days_since_last": 5.0, "matches_7d": 2.0, "prev_retired": 0.0, "prev_match_3set": 0.0,
+        "ridge_bt_overall": 0.10, "ridge_bt_hard": 0.05, "ridge_bt_fast_delta": 0.01, "ridge_bt_var": 0.04,
+        "ch5_has_state": 1.0,
+        "ch5_ka_mu": 0.25, "ch5_ka_var": 0.20, "ch5_ka_hard": 0.28, "ch5_ka_clay": 0.15, "ch5_ka_grass": 0.18,
+        "ch5_ks_mu": 0.10, "ch5_lpts": 5.6, "ch5_rk_mom90": 0.65, "ch5_rk_best": 5.6,
+        "ch5_dob_days": 13900.0,  # ~19yo prodigy in Jan 2027 (epoch day ~20820)
+        "ch5_n_prior": 45.0, "ch5_n_hard": 38.0, "ch5_n_clay": 5.0, "ch5_n_grass": 2.0,
+        "ch5_m14": 4.0, "ch5_prev_ret": 0.0,
+    }
+    prodigy = dict(base)
+    journeyman = dict(
+        base,
+        ch5_ka_mu=0.10, ch5_ka_hard=0.10, ch5_ks_mu=0.10,
+        ch5_lpts=5.1, ch5_rk_mom90=-0.15, ch5_rk_best=5.9,
+        ch5_dob_days=9400.0,  # ~31yo veteran
+        ch5_n_prior=420.0, ch5_n_hard=120.0, ch5_n_clay=280.0,
+        rf_wt_gm_res=-0.03, ch5_prev_ret=1.0,
+    )
+
+    # 1. Exact < 1e-12 P1 <-> P2 antisymmetry across all surfaces and rounds
+    for surf in ("Hard", "Clay", "Grass"):
+        for rnd in ("Q1", "R32", "SF"):
+            l_ab = ev7.compute_atp_challenger_v5_logit(
+                prodigy, journeyman, tour="atp", surface=surf, tourney_level="C", round_label=rnd, match_date="2027-01-05"
+            )
+            l_ba = ev7.compute_atp_challenger_v5_logit(
+                journeyman, prodigy, tour="atp", surface=surf, tourney_level="C", round_label=rnd, match_date="2027-01-05"
+            )
+            assert l_ab is not None and l_ba is not None
+            assert abs(l_ab + l_ba) < 1e-12
+            p_ab = ev7.price_v7_matchup(
+                prodigy, journeyman, tour="atp", surface=surf, tourney_level="C", round_label=rnd, match_date="2027-01-05"
+            )
+            p_ba = ev7.price_v7_matchup(
+                journeyman, prodigy, tour="atp", surface=surf, tourney_level="C", round_label=rnd, match_date="2027-01-05"
+            )
+            assert p_ab["challenger_v5_applied"] is True
+            assert p_ab["engine"] == "chall_v5_ridge"
+            assert abs(p_ab["p_win_1"] + p_ba["p_win_1"] - 1.0) < 1e-12
+
+    # 2. Rising hard-court prodigy strongly favored over aging clay journeyman on Hard
+    pr_hard = ev7.price_v7_matchup(prodigy, journeyman, tour="atp", surface="Hard", tourney_level="C", match_date="2027-01-05")
+    assert pr_hard["p_win_1"] > 0.65
+
+    # 3. Strictly gated OFF on ATP Main Tour, WTA Main, WTA 125K, and legacy dicts without ch5_has_state
+    for tr, lvl in (("atp", "A"), ("atp", "M"), ("atp", "G"), ("wta", "C"), ("wta", "P")):
+        res = ev7.price_v7_matchup(prodigy, journeyman, tour=tr, surface="Hard", tourney_level=lvl, match_date="2027-01-05")
+        assert res["challenger_v5_applied"] is False
+        assert res["engine"] != "chall_v5_ridge"
+    legacy = dict(prodigy, ch5_has_state=0.0)
+    assert ev7.compute_atp_challenger_v5_logit(legacy, journeyman, tour="atp", surface="Hard", tourney_level="C") is None
